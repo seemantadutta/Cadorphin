@@ -12,6 +12,7 @@ import os
 import sys
 import time
 import traceback
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -60,11 +61,13 @@ def _forget_project_modules(root: Path) -> None:
     importlib.invalidate_caches()
 
 
-# A long-lived worker (cadkit serve) sets this: a request whose project files are unchanged since
-# the last run reuses that run's bodies instead of running model.py again. It assumes that a
-# model depends only on the files in its project folder, which is what the agent rules ask for.
+# A long-lived worker (cadkit serve) sets this: a request whose project files are as they were in
+# a recent run reuses that run's bodies instead of running model.py again (so undoing a change is
+# quick too). It assumes that a model depends only on the files in its project folder, which is
+# what the agent rules ask for.
 REUSE_RUNS = False
-_last_run: tuple[str, dict[str, Body], Any] | None = None
+MAX_RUNS = 5
+_runs: OrderedDict[str, tuple[dict[str, Body], Any]] = OrderedDict()  # by inputs_key, oldest first
 
 INPUT_SKIP_DIRS = {".cad", "__pycache__", ".git", ".venv", "venv", "node_modules", ".pytest_cache"}
 MAX_INPUT_FILES = 2000
@@ -104,17 +107,19 @@ def inputs_key(root: Path) -> str | None:
 
 
 def run_model(project: Project) -> dict[str, Body]:
-    global _last_run
     key = inputs_key(project.root) if REUSE_RUNS else None
-    if key is not None and _last_run is not None and _last_run[0] == key:
+    if key is not None and key in _runs:
+        _runs.move_to_end(key)
+        bodies, run_model.params = _runs[key]
         run_model.reused = True
-        run_model.params = _last_run[2]
-        return _last_run[1]
+        return bodies
     run_model.reused = False
-    _last_run = None
     bodies = _run_model(project)
-    if key is not None:
-        _last_run = (key, bodies, run_model.params)
+    # Not if a file changed meanwhile: the model may have read it before or after
+    if key is not None and inputs_key(project.root) == key:
+        _runs[key] = (bodies, run_model.params)
+        while len(_runs) > MAX_RUNS:
+            _runs.popitem(last=False)
     return bodies
 
 

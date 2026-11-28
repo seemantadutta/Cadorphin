@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useBackend } from "../backend/context";
-import type { Backend, BodyInfo, BuildManifest, CheckReport, EngineInfo, HistoryMove, NewProjectOptions, ParamValue, Problem, ProjectInfo } from "../backend/types";
+import type { Backend, BodyInfo, BuildManifest, CheckReport, EngineInfo, HistoryMove, HistoryStatus, NewProjectOptions, ParamValue, Problem, ProjectInfo } from "../backend/types";
 import type { Topo } from "../viewer/topo";
 import type { ViewerBody } from "../viewer/Viewer";
 import { settings } from "../settings";
@@ -66,6 +66,7 @@ async function loadViewerBodies(backend: Backend, bodies: BodyInfo[], previous: 
   );
 }
 
+const NO_HISTORY: HistoryStatus = { undo: null, redo: null, back_to_working: false, steps: [], pos: 0, error: null };
 const MAX_LOG = 400;
 const MAX_RECENT = 8;
 
@@ -124,6 +125,35 @@ export function useProject() {
       .catch((e) => patch({ engineError: String(e), starting: false }));
   }, [backend, patch]);
 
+  /**
+   * Show the cached build of the files as they are now, if there is one, while the real build runs
+   * and replaces it. Undo, redo and setting a value back are then immediate.
+   */
+  const previewSeq = useRef(0);
+  const previewsShown = useRef(0);
+  const showCached = useCallback(async () => {
+    const gen = generation.current;
+    const seq = ++previewSeq.current;
+    try {
+      const t0 = performance.now();
+      const cached = await backend.cachedBuild();
+      if (!cached) return;
+      const bodies = await loadViewerBodies(backend, cached.bodies.filter((b) => b.glb), viewerBodiesRef.current);
+      if (gen !== generation.current || seq !== previewSeq.current || landed.current === seq) return;
+      if (!cached.bodies.some((b) => b.glb)) return; // nothing to show: wait for the build, as usual
+      previewsShown.current += 1;
+      const shown = viewerBodiesRef.current;
+      if (bodies.length !== shown.length || bodies.some((b, i) => b !== shown[i])) {
+        log("info", `Showing the cached build (${Math.round(performance.now() - t0)} ms) while rebuilding`);
+      }
+      patch({ manifest: cached, viewerBodies: bodies, problems: cached.problems, lastCheck: null });
+    } catch {
+      // Only a preview: the real build follows
+    }
+  }, [backend, log, patch]);
+  /** The preview whose real build has already been shown, so a slow preview can't replace it. */
+  const landed = useRef(0);
+
   const rebuild = useCallback(async () => {
     if (!projectRef.current) return;
     if (building.current) {
@@ -136,6 +166,7 @@ export function useProject() {
       do {
         pending.current = false;
         const gen = generation.current;
+        const previews = previewsShown.current;
         const t0 = performance.now();
         const manifest = await backend.build();
         if (manifest.log) log("output", manifest.log);
@@ -149,10 +180,14 @@ export function useProject() {
           pending.current = projectRef.current !== null;
           continue;
         }
+        if (pending.current && previewsShown.current !== previews) {
+          continue; // a newer state is already on screen, from the cache: don't flip back to this one
+        }
         const ms = Math.round(performance.now() - t0);
         const failed = manifest.exit_code === 2 || manifest.exit_code === 3;
         if (failed) manifest.errors.forEach((e) => log("error", e));
         else log("info", `Built ${manifest.bodies.length} bodies in ${(ms / 1000).toFixed(1)} s`);
+        if (!pending.current) landed.current = previewSeq.current;
         patch((s) => ({
           manifest,
           status: failed ? "error" : "built",
@@ -329,6 +364,8 @@ export function useProject() {
     return backend.onFileChanged(async (paths) => {
       if (!projectRef.current) return;
       log("info", `Changed: ${paths.join(", ")}`);
+      if (building.current) pending.current = true; // the build under way is of older files
+      void showCached();
       try {
         const project = await backend.projectInfo();
         projectRef.current = project;
@@ -338,22 +375,26 @@ export function useProject() {
       }
       await rebuild();
     });
-  }, [backend, log, patch, rebuild]);
+  }, [backend, log, patch, rebuild, showCached]);
 
   /** Undo, redo, or back to the last working build. The watcher then refreshes and rebuilds. */
   const historyBusy = useRef(false);
   const historyGo = useCallback(
-    async (to: HistoryMove) => {
+    async (to: HistoryMove, id?: number) => {
       if (!projectRef.current || historyBusy.current) return; // a held key must not queue up undos
       historyBusy.current = true;
       try {
-        const moved = await backend.historyGo(to);
+        const moved = await backend.historyGo(to, id);
         if (!moved) {
+          if (to === "jump") return; // already there
           log("info", to === "undo" ? "Nothing to undo" : to === "redo" ? "Nothing to redo" : "No earlier working build");
           return;
         }
-        const done = to === "undo" ? "Undid" : to === "redo" ? "Redid" : "Went back to the working build after";
+        const done = to === "undo" ? "Undid" : to === "redo" ? "Redid" : to === "jump" ? "Went to the state after" : "Went back to the working build after";
         log("info", `${done}: ${moved.label}${moved.files.length ? ` (${moved.files.join(", ")})` : ""}`);
+        // Now, rather than when the watcher reports it. The rebuild follows from the watcher.
+        if (building.current) pending.current = true;
+        if (moved.files.length) void showCached();
         if (moved.skipped.length) log("error", `Too large for undo, left as they are: ${moved.skipped.join(", ")}`);
       } catch {
         /* onHistory reports it */
@@ -361,13 +402,17 @@ export function useProject() {
         historyBusy.current = false;
       }
     },
-    [backend, log],
+    [backend, log, showCached],
   );
 
   // Say once why undo doesn't work (say, too many files), not on every save.
   const historyError = useRef<string | null>(null);
+  // Not part of ProjectState: Rust sends a project's history while opening it, before the state is reset for it.
+  const [history, setHistory] = useState<HistoryStatus>(NO_HISTORY);
   useEffect(() => {
-    return backend.onHistory(({ error }) => {
+    return backend.onHistory((status) => {
+      const { error } = status;
+      setHistory(status);
       if (error && error !== historyError.current) log("error", `Undo history: ${error}`);
       historyError.current = error;
     });
@@ -416,5 +461,5 @@ export function useProject() {
       .finally(() => patch({ starting: false }));
   }, [backend, openProject, patch]);
 
-  return { state, recent, openProject, closeProject, createProject, forgetRecent, rebuild, runCheck, setParam, setPrinter, historyGo, log };
+  return { state, recent, openProject, closeProject, createProject, forgetRecent, rebuild, runCheck, setParam, setPrinter, history, historyGo, log };
 }

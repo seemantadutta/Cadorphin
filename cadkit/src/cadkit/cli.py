@@ -48,7 +48,7 @@ def print_result(res: dict[str, Any], out: Out) -> None:
     if "script_ms" in res:
         out.p(f"{out.ok} Script ran in {res['script_ms'] / 1000:.1f} s")
     elif res.get("model_reused"):
-        out.p(f"{out.ok} Project files unchanged since the engine's last run: reused its bodies")
+        out.p(f"{out.ok} Project files are as they were in a recent run: reused its bodies")
     for e in res["errors"]:
         out.p(f"{out.err} {e}" if "\n" not in e else f"{out.err} Script error:\n{e}")
     if res["bodies"]:

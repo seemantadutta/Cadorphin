@@ -34,6 +34,12 @@ interface Settings {
   newProjectAgent: string;
   /** Per project folder (see projectKey). Per user and machine, so not stored in the project. */
   projectAgents: Record<string, ProjectAgent>;
+  /** The History pane, under the project tree. */
+  historyOpen: boolean;
+  historyHeight: number;
+  /** How many changes undo remembers, and the size of each project's build cache (0 = off). */
+  undoSteps: number;
+  buildCacheMb: number;
   controls: ControlsMode;
   projection: Projection;
   theme: ThemeChoice;
@@ -57,6 +63,10 @@ const DEFAULTS: Settings = {
   exportExcluded: {},
   sidebarFolds: {},
   projectAgents: {},
+  historyOpen: true,
+  historyHeight: 220,
+  undoSteps: 200,
+  buildCacheMb: 500,
   controls: "orbit",
   projection: "perspective",
   theme: "system",

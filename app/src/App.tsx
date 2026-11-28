@@ -6,6 +6,7 @@ import { BottomPanel, type BottomTab, type TermTab } from "./components/BottomPa
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ExportDialog, type ExportOutcome } from "./components/ExportDialog";
 import { NewProjectDialog } from "./components/NewProjectDialog";
+import { HistoryPane } from "./components/HistoryPane";
 import { PreferencesDialog, type PrefsSection } from "./components/PreferencesDialog";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
@@ -44,8 +45,17 @@ function isTextEntry(target: EventTarget | null): boolean {
 
 export function App() {
   const backend = useBackend();
-  const { state, recent, openProject, closeProject, createProject, forgetRecent, runCheck, setParam, setPrinter, historyGo, log } = useProject();
+  const { state, recent, openProject, closeProject, createProject, forgetRecent, runCheck, setParam, setPrinter, history, historyGo, log } = useProject();
   const [hidden, setHidden] = useState<Set<string>>(new Set());
+  const [historyOpen, setHistoryOpen] = useState(settings.get("historyOpen"));
+  const toggleHistory = useCallback(
+    () =>
+      setHistoryOpen((o) => {
+        settings.set("historyOpen", !o);
+        return !o;
+      }),
+    [],
+  );
   const [panelOpen, setPanelOpen] = useState(settings.get("bottomPanelOpen"));
   const [tab, setTab] = useState<BottomTab>("log");
   const [terminals, setTerminals] = useState<TermTab[]>([]);
@@ -180,11 +190,12 @@ export function App() {
         else if (id === "close") close();
         else if (id === "export") openExport();
         else if (id === "undo" || id === "redo" || id === "back_to_working") void historyGo(id);
+        else if (id === "toggle_history") toggleHistory();
         else if (id === "preferences") setDialog({ kind: "prefs", section: "printer" });
         else if (id === "about") setDialog({ kind: "about" });
         else if (id === "check_updates") setUpdateCheck((n) => n + 1);
       }),
-    [backend, newProject, openFolder, close, openExport, historyGo],
+    [backend, newProject, openFolder, close, openExport, historyGo, toggleHistory],
   );
 
   // Ctrl/Cmd+Shift+C runs checks. Ctrl/Cmd+, opens Preferences (the menu accelerator does too;
@@ -197,6 +208,9 @@ export function App() {
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "e") {
         e.preventDefault();
         openExport();
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "h") {
+        e.preventDefault();
+        toggleHistory();
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key === ",") {
         e.preventDefault();
         setDialog((d) => d ?? { kind: "prefs", section: "printer" });
@@ -204,7 +218,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [check, openExport]);
+  }, [check, openExport, toggleHistory]);
 
   // Ctrl/Cmd+Z undoes the last model change; Ctrl/Cmd+Shift+Z or Ctrl+Y redoes it. Not as menu
   // accelerators: terminals (a textarea, to the page) and text fields keep these keys.
@@ -464,16 +478,19 @@ export function App() {
       />
       <div className="main">
         {state.project && (
-          <Sidebar
-            project={state.project}
-            bodies={bodies}
-            hidden={hidden}
-            activeFile={activeFile}
-            onOpenFile={openFile}
-            onToggleBody={toggleBody}
-            onSetParam={setParam}
-            onExportBody={openExport}
-          />
+          <div className="left">
+            <Sidebar
+              project={state.project}
+              bodies={bodies}
+              hidden={hidden}
+              activeFile={activeFile}
+              onOpenFile={openFile}
+              onToggleBody={toggleBody}
+              onSetParam={setParam}
+              onExportBody={openExport}
+            />
+            {historyOpen && <HistoryPane history={history} onGo={historyGo} onClose={toggleHistory} />}
+          </div>
         )}
         <main className="center">
           {state.project ? (

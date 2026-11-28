@@ -7,7 +7,7 @@ import type { ControlsMode } from "../viewer/Viewer";
 import { Dialog } from "./Dialog";
 import { volumeText } from "./format";
 
-export type PrefsSection = "printer" | "appearance" | "viewer" | "terminals" | "export";
+export type PrefsSection = "printer" | "appearance" | "viewer" | "terminals" | "export" | "undo";
 
 const SECTIONS: { id: PrefsSection; label: string }[] = [
   { id: "printer", label: "Printer" },
@@ -15,6 +15,7 @@ const SECTIONS: { id: PrefsSection; label: string }[] = [
   { id: "viewer", label: "Viewer" },
   { id: "terminals", label: "Terminals" },
   { id: "export", label: "Export" },
+  { id: "undo", label: "Undo" },
 ];
 
 interface Props {
@@ -55,6 +56,7 @@ export function PreferencesDialog(props: Props) {
           )}
           {section === "terminals" && <TerminalsSection />}
           {section === "export" && <ExportSection />}
+          {section === "undo" && <UndoSection />}
           {section === "viewer" && (
             <section>
               <h3>Mouse controls</h3>
@@ -91,6 +93,56 @@ function ExportSection() {
         Ask which bodies to export
       </label>
       <p className="muted small">The export dialog lists the bodies so you can leave some out. When off, every export includes all bodies.</p>
+    </section>
+  );
+}
+
+const STEP_CHOICES = [50, 200, 1000];
+const CACHE_CHOICES = [0, 100, 500, 2000];
+
+function UndoSection() {
+  const backend = useBackend();
+  const [steps, setSteps] = useState(settings.get("undoSteps"));
+  const [cacheMb, setCacheMb] = useState(settings.get("buildCacheMb"));
+  const [error, setError] = useState<string | null>(null);
+  const apply = (next: { steps: number; cacheMb: number }) => {
+    setSteps(next.steps);
+    setCacheMb(next.cacheMb);
+    settings.set("undoSteps", next.steps);
+    settings.set("buildCacheMb", next.cacheMb);
+    backend.setLimits({ steps: next.steps, cache_mb: next.cacheMb }).then(
+      () => setError(null),
+      (e) => setError(String(e)),
+    );
+  };
+  return (
+    <section>
+      <h3>Changes to remember</h3>
+      <label className="choice">
+        <select className="text-input" value={steps} onChange={(e) => apply({ steps: Number(e.target.value), cacheMb })}>
+          {STEP_CHOICES.map((n) => (
+            <option key={n} value={n}>
+              {n} changes
+            </option>
+          ))}
+        </select>
+      </label>
+      <p className="muted small">For each project. Lowering this drops the oldest changes the next time something changes.</p>
+      <h3>Build cache</h3>
+      <label className="choice">
+        <select className="text-input" value={cacheMb} onChange={(e) => apply({ steps, cacheMb: Number(e.target.value) })}>
+          {CACHE_CHOICES.map((mb) => (
+            <option key={mb} value={mb}>
+              {mb === 0 ? "Off" : mb < 1000 ? `${mb} MB` : `${mb / 1000} GB`}
+            </option>
+          ))}
+        </select>
+      </label>
+      <p className="muted small">
+        Keeps recent builds of each project in its <code>.cad</code> folder, so undo shows the model right away instead of after a
+        rebuild. The least recently used builds are dropped first. Off deletes the open project's cache.
+      </p>
+      {error && <p className="error-text small">{error}</p>}
     </section>
   );
 }

@@ -24,7 +24,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 const VERSION: u32 = 1;
-pub const MAX_STEPS: usize = 200;
+pub const DEFAULT_STEPS: usize = 200;
 /// File edits this close together (an agent working through one request) are one step.
 const MERGE_FILES_MS: u64 = 5_000;
 /// Changes to the same parameter this close together (arrow-key nudges) are one step.
@@ -68,6 +68,9 @@ pub enum Cause {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Step {
+    /// Names the step to the UI: positions shift as steps are dropped. Never reused.
+    #[serde(default)]
+    id: u64,
     files: Files,
     cause: Cause,
     label: String,
@@ -84,6 +87,8 @@ struct Journal {
     pos: usize,
     /// The next change starts a new step, even if it comes soon (set after undo, redo and reopening).
     sealed: bool,
+    #[serde(default)]
+    next_id: u64,
 }
 
 /// What Undo and Redo would do now.
@@ -93,13 +98,33 @@ pub struct Status {
     pub redo: Option<String>,
     /// The current state doesn't build and an earlier one did.
     pub back_to_working: bool,
+    /// Every step, oldest first, and which one the project is at.
+    pub steps: Vec<StepInfo>,
+    pub pos: usize,
 }
+
+/// One row of the History pane.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StepInfo {
+    pub id: u64,
+    pub label: String,
+    /// Made in the app, rather than by an agent or editor.
+    pub by_app: bool,
+    pub time_ms: u64,
+    pub built: Option<bool>,
+    /// Files it changed (the first few).
+    pub files: Vec<String>,
+}
+
+const MAX_FILES_SHOWN: usize = 12;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Move {
     Undo,
     Redo,
     BackToWorking,
+    /// To the step with this id (a click in the History pane).
+    Jump(u64),
 }
 
 #[derive(Debug, Serialize)]
@@ -125,6 +150,7 @@ pub struct History {
     root: PathBuf,
     dir: PathBuf,
     journal: Journal,
+    max_steps: usize,
 }
 
 impl History {
@@ -137,7 +163,7 @@ impl History {
         self.save()
     }
 
-    pub fn load(root: &Path) -> Result<Self, String> {
+    pub fn load(root: &Path, max_steps: usize) -> Result<Self, String> {
         let dir = root.join(".cad").join("history");
         fs::create_dir_all(dir.join("objects")).map_err(|e| format!("{}: {e}", dir.display()))?;
         let path = dir.join("history.json");
@@ -153,8 +179,9 @@ impl History {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
-        let journal = journal.unwrap_or(Journal { version: VERSION, steps: vec![], pos: 0, sealed: true });
-        Ok(Self { root: root.to_path_buf(), dir, journal })
+        let journal = journal.unwrap_or(Journal { version: VERSION, steps: vec![], pos: 0, sealed: true, next_id: 1 });
+        let journal = journal.with_ids();
+        Ok(Self { root: root.to_path_buf(), dir, journal, max_steps: max_steps.max(2) })
     }
 
     pub fn status(&self) -> Status {
@@ -163,6 +190,18 @@ impl History {
             undo: (j.pos > 0).then(|| j.steps[j.pos].label.clone()),
             redo: j.steps.get(j.pos + 1).map(|s| s.label.clone()),
             back_to_working: j.steps.get(j.pos).is_some_and(|s| s.built == Some(false)) && self.last_working().is_some(),
+            steps: j.steps.iter().enumerate().map(|(i, s)| StepInfo {
+                id: s.id,
+                label: s.label.clone(),
+                by_app: matches!(s.cause, Cause::Param { .. } | Cause::App { .. }),
+                time_ms: s.time_ms,
+                built: s.built,
+                files: match i.checked_sub(1) {
+                    Some(prev) => changed_files(&j.steps[prev].files, &s.files).into_iter().take(MAX_FILES_SHOWN).cloned().collect(),
+                    None => vec![],
+                },
+            }).collect(),
+            pos: j.pos,
         }
     }
 
@@ -187,33 +226,35 @@ impl History {
         let j = &mut self.journal;
         if j.steps.is_empty() {
             let label = "Start".to_string();
-            j.steps.push(Step { files: scan.files.clone(), cause: Cause::Start, label, time_ms: now, built: None });
+            let id = j.new_id();
+            j.steps.push(Step { id, files: scan.files.clone(), cause: Cause::Start, label, time_ms: now, built: None });
             j.pos = 0;
             self.save()?;
             return Ok(true);
         }
         let dropped = j.steps.len() > j.pos + 1;
         j.steps.truncate(j.pos + 1); // a new change ends what could be redone
-        let cause = match j.merged_cause(&cause, now) {
+        let (cause, id) = match j.merged_cause(&cause, now) {
             Some(merged) => {
+                let id = j.steps[j.pos].id;
                 j.steps.pop();
                 j.pos -= 1;
-                merged
+                (merged, id)
             }
-            None => cause,
+            None => (cause, j.new_id()),
         };
         // Merging may cancel out: the files are back to what they were before
         if j.steps[j.pos].files != scan.files {
             let label = label_for(&cause, &j.steps[j.pos].files, &scan.files);
-            j.steps.push(Step { files: scan.files.clone(), cause, label, time_ms: now, built: None });
+            j.steps.push(Step { id, files: scan.files.clone(), cause, label, time_ms: now, built: None });
             j.pos += 1;
             j.sealed = false;
         } else {
             j.sealed = true;
         }
-        let pruned = j.steps.len() > MAX_STEPS;
+        let pruned = j.steps.len() > self.max_steps;
         if pruned {
-            let extra = j.steps.len() - MAX_STEPS;
+            let extra = j.steps.len() - self.max_steps;
             j.steps.drain(..extra);
             j.pos -= extra;
         }
@@ -253,6 +294,12 @@ impl History {
                 Some(i) => (i, self.journal.steps[i].label.clone()),
                 None => return Ok(None),
             },
+            Move::Jump(id) => match self.journal.steps.iter().position(|s| s.id == id) {
+                Some(i) if i == pos => return Ok(None),
+                Some(i) => (i, self.journal.steps[i].label.clone()),
+                // Usually because files had changed unrecorded, which ended what could be redone
+                None => return Err("That change is no longer in the history".into()),
+            },
             _ => return Ok(None),
         };
         let goal = self.journal.steps[target].files.clone();
@@ -270,7 +317,7 @@ impl History {
         self.journal.sealed = true;
         self.save()?;
         let note = json!({
-            "action": match to { Move::Undo => "undo", Move::Redo => "redo", Move::BackToWorking => "back_to_working" },
+            "action": match to { Move::Undo => "undo", Move::Redo => "redo", Move::BackToWorking => "back_to_working", Move::Jump(_) => "go_to_state_after" },
             "change": label, "files": files, "time_ms": now,
         });
         let _ = write_atomic(&self.dir.join("last-undo.json"), note.to_string().as_bytes());
@@ -454,6 +501,24 @@ impl History {
 }
 
 impl Journal {
+    fn new_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id - 1
+    }
+
+    /// Histories written before steps had ids get them now; later loads of the same file agree.
+    fn with_ids(mut self) -> Self {
+        let distinct: BTreeSet<u64> = self.steps.iter().map(|s| s.id).collect();
+        if distinct.len() != self.steps.len() || distinct.contains(&0) {
+            for (i, s) in self.steps.iter_mut().enumerate() {
+                s.id = i as u64 + 1;
+            }
+        }
+        let max = self.steps.iter().map(|s| s.id).max().unwrap_or(0);
+        self.next_id = self.next_id.max(max.saturating_add(1));
+        self
+    }
+
     /// The cause of the current step if this change belongs to it.
     fn merged_cause(&self, cause: &Cause, now: u64) -> Option<Cause> {
         if self.sealed || self.pos == 0 {
@@ -484,14 +549,17 @@ fn valid_rel(rel: &str) -> bool {
     plain && !rel.contains(['\\', ':']) && parts.iter().all(|p| !p.is_empty()) && is_tracked(&parts)
 }
 
+fn changed_files<'a>(before: &'a Files, after: &'a Files) -> BTreeSet<&'a String> {
+    before.keys().chain(after.keys()).filter(|r| before.get(*r) != after.get(*r)).collect()
+}
+
 fn label_for(cause: &Cause, before: &Files, after: &Files) -> String {
     match cause {
         Cause::Start => "Start".into(),
         Cause::Param { name, from, to } => format!("{name} {from} → {to}"),
         Cause::App { label } => label.clone(),
         Cause::Files => {
-            let names: BTreeSet<&String> = before.keys().chain(after.keys()).filter(|r| before.get(*r) != after.get(*r)).collect();
-            match names.iter().collect::<Vec<_>>().as_slice() {
+            match changed_files(before, after).iter().collect::<Vec<_>>().as_slice() {
                 [one] => format!("edit to {one}"),
                 [a, b] => format!("edits to {a} and {b}"),
                 many => format!("edits to {} files", many.len()),
@@ -509,7 +577,7 @@ fn id_of(files: &Files) -> String {
 }
 
 /// Writes `<name>.tmp` next to the file, then renames it, so no reader sees half a file.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = path.with_file_name(format!(".{name}.cadorphin.tmp"));
     let perms = fs::metadata(path).ok().map(|m| m.permissions());
@@ -551,7 +619,7 @@ mod tests {
             fs::read_to_string(self.0.join(rel)).ok()
         }
         fn open(&self) -> History {
-            let mut h = History::load(&self.0).unwrap();
+            let mut h = History::load(&self.0, DEFAULT_STEPS).unwrap();
             h.begin_session(0).unwrap();
             h
         }
@@ -575,7 +643,7 @@ mod tests {
         let p = Project::new();
         p.write("model.py", "a\r\nb\n");
         let mut h = p.open();
-        assert_eq!(h.status(), Status::default());
+        assert_eq!((h.status().undo, h.status().redo), (None, None));
         p.write("model.py", "changed");
         assert!(h.record(Cause::Files, 10_000).unwrap());
         assert_eq!(h.status().undo.as_deref(), Some("edit to model.py"));
@@ -702,7 +770,7 @@ mod tests {
             h.record(Cause::Files, 10_000).unwrap();
         }
         p.write("model.py", "v3"); // edited while the app was closed
-        let mut h = History::load(&p.0).unwrap();
+        let mut h = History::load(&p.0, DEFAULT_STEPS).unwrap();
         h.begin_session(10_500).unwrap();
         h.go(Move::Undo, 20_000).unwrap();
         assert_eq!(p.read("model.py").unwrap(), "v2");
@@ -776,10 +844,81 @@ mod tests {
             fs::create_dir_all(p.0.join(".cad/history")).unwrap();
             fs::write(p.0.join(".cad/history/history.json"), bad).unwrap();
             let mut h = p.open();
-            assert_eq!(h.status(), Status::default());
+            assert_eq!((h.status().undo, h.status().redo, h.status().steps.len()), (None, None, 1));
             assert!(p.0.join(".cad/history/history.unreadable.json").is_file());
             assert!(h.go(Move::Undo, 1).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn jumping_to_any_step() {
+        let p = Project::new();
+        let mut h = p.open();
+        for v in 2..6u64 {
+            p.write("model.py", &format!("v{v}"));
+            h.record(Cause::Files, v * 10_000).unwrap();
+        }
+        let s = h.status();
+        assert_eq!((s.steps.len(), s.pos), (5, 4));
+        assert_eq!(s.steps[1].files, ["model.py"]);
+        assert!(!s.steps[1].by_app);
+        h.go(Move::Jump(s.steps[1].id), 100_000).unwrap().unwrap();
+        assert_eq!(p.read("model.py").unwrap(), "v2");
+        assert_eq!(h.status().steps, s.steps, "jumping back keeps the later steps");
+        h.go(Move::Jump(s.steps[4].id), 100_000).unwrap().unwrap();
+        assert_eq!(p.read("model.py").unwrap(), "v5");
+        assert!(h.go(Move::Jump(s.steps[4].id), 100_000).unwrap().is_none()); // already there
+        assert!(h.go(Move::Jump(999), 100_000).is_err());
+
+        // A step dropped by a new change is never mistaken for the one that took its place
+        h.go(Move::Jump(s.steps[2].id), 110_000).unwrap();
+        p.write("model.py", "other");
+        h.record(Cause::Files, 120_000).unwrap();
+        for gone in [s.steps[3].id, s.steps[4].id] {
+            assert!(h.go(Move::Jump(gone), 130_000).is_err());
+        }
+        assert_eq!(p.read("model.py").unwrap(), "other");
+    }
+
+    #[test]
+    fn unrecorded_changes_survive_a_jump() {
+        let p = Project::new();
+        let mut h = p.open();
+        for v in 2..5u64 {
+            p.write("model.py", &format!("v{v}"));
+            h.record(Cause::Files, v * 10_000).unwrap();
+        }
+        let s = h.status();
+        h.go(Move::Jump(s.steps[1].id), 90_000).unwrap();
+        p.write("model.py", "mid-edit"); // not reported yet, and it ends the redo steps
+        assert!(h.go(Move::Jump(s.steps[3].id), 95_000).is_err());
+        assert_eq!(p.read("model.py").unwrap(), "mid-edit");
+        h.go(Move::Jump(s.steps[0].id), 99_000).unwrap().unwrap();
+        h.go(Move::Redo, 99_000).unwrap();
+        h.go(Move::Redo, 99_000).unwrap();
+        assert_eq!(p.read("model.py").unwrap(), "mid-edit");
+    }
+
+    #[test]
+    fn a_history_from_before_steps_had_ids_still_loads() {
+        let p = Project::new();
+        let mut h = p.open();
+        p.write("model.py", "v2");
+        h.record(Cause::Files, 10_000).unwrap();
+        let mut j: serde_json::Value = serde_json::from_slice(&fs::read(h.dir.join("history.json")).unwrap()).unwrap();
+        j.as_object_mut().unwrap().remove("next_id");
+        for s in j["steps"].as_array_mut().unwrap() {
+            s.as_object_mut().unwrap().remove("id");
+        }
+        fs::write(h.dir.join("history.json"), j.to_string()).unwrap();
+        let mut h = History::load(&p.0, DEFAULT_STEPS).unwrap();
+        let ids: Vec<u64> = h.status().steps.iter().map(|s| s.id).collect();
+        assert_eq!(ids, [1, 2]);
+        h.go(Move::Jump(1), 20_000).unwrap().unwrap();
+        assert_eq!(p.read("model.py").unwrap(), "v1");
+        p.write("model.py", "v3");
+        h.record(Cause::Files, 30_000).unwrap();
+        assert_eq!(h.status().steps[1].id, 3);
     }
 
     #[test]
@@ -811,17 +950,18 @@ mod tests {
     fn old_steps_and_their_contents_are_dropped() {
         let p = Project::new();
         let mut h = p.open();
-        for i in 0..MAX_STEPS + 20 {
+        h.max_steps = 50;
+        for i in 0..70 {
             p.write("model.py", &format!("version {i}"));
             h.record(Cause::Files, 10_000 * (i as u64 + 1)).unwrap();
         }
-        assert_eq!(h.journal.steps.len(), MAX_STEPS);
-        assert_eq!(p.objects(), MAX_STEPS + 1); // each model.py, and the one params.toml
+        assert_eq!(h.journal.steps.len(), 50);
+        assert_eq!(p.objects(), 51); // each model.py, and the one params.toml
         let mut undone = 0;
         while h.go(Move::Undo, u64::MAX / 2).unwrap().is_some() {
             undone += 1;
         }
-        assert_eq!(undone, MAX_STEPS - 1);
+        assert_eq!(undone, 49);
         assert_eq!(p.read("model.py").unwrap(), "version 20");
     }
 

@@ -37,18 +37,41 @@ export type MenuId =
   | "undo"
   | "redo"
   | "back_to_working"
+  | "toggle_history"
   | "preferences"
   | "about"
   | "check_updates";
 
-export type HistoryMove = "undo" | "redo" | "back_to_working";
+/** "jump" goes to the step with a given id. */
+export type HistoryMove = "undo" | "redo" | "back_to_working" | "jump";
+
+/** One change in the project's history. */
+export interface HistoryStep {
+  id: number;
+  label: string;
+  /** Made in the app, rather than by an agent or editor. */
+  by_app: boolean;
+  time_ms: number;
+  /** Did the model build in this state? null = not built yet. */
+  built: boolean | null;
+  files: string[];
+}
 
 /** What Undo and Redo would change now (null = nothing to undo or redo). */
 export interface HistoryStatus {
   undo: string | null;
   redo: string | null;
   back_to_working: boolean;
+  /** Oldest first; `pos` is the one the project is at. */
+  steps: HistoryStep[];
+  pos: number;
   error: string | null;
+}
+
+/** Preferences for undo. `cache_mb` is per project; 0 turns the build cache off. */
+export interface Limits {
+  steps: number;
+  cache_mb: number;
 }
 
 /** An undo or redo that was done. */
@@ -213,7 +236,10 @@ export interface Backend {
   projectInfo(): Promise<ProjectInfo>;
   onFileChanged(cb: (paths: string[]) => void): Unsubscribe;
   /** Puts the project's files back (undo/redo). The watcher then triggers a rebuild. Null: nothing to do. */
-  historyGo(to: HistoryMove): Promise<HistoryMoved | null>;
+  historyGo(to: HistoryMove, id?: number): Promise<HistoryMoved | null>;
+  /** An earlier build of the project's files as they are now, or null. Its files load through loadAsset(). */
+  cachedBuild(): Promise<BuildManifest | null>;
+  setLimits(limits: Limits): Promise<void>;
   onHistory(cb: (status: HistoryStatus) => void): Unsubscribe;
   /** Terminal cadkit runs handled by the app's engine. */
   onAgentRun(cb: (run: AgentRun) => void): Unsubscribe;

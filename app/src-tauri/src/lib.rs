@@ -2,6 +2,7 @@
 //! watches the project folder and serves files to the UI. All CAD work happens in cadkit.
 
 mod bridge;
+mod build_cache;
 mod engine;
 mod history;
 mod reaper;
@@ -49,6 +50,35 @@ struct AppState {
     /// One history operation at a time (see history.rs). Never held while updating the menu, which
     /// waits for the main thread.
     history: Mutex<()>,
+    /// One build cache operation at a time (see build_cache.rs).
+    builds: Mutex<()>,
+    limits: Mutex<Limits>,
+    /// What the UI and menu last heard about the history, so they are only told of changes.
+    published: Mutex<Option<(Status, Option<String>)>>,
+}
+
+/// The user's Preferences for undo. The UI sends them when it opens a project and when they change.
+#[derive(Clone, Copy, serde::Deserialize)]
+struct Limits {
+    steps: usize,
+    /// Size of each project's build cache; 0 turns it off.
+    cache_mb: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { steps: history::DEFAULT_STEPS, cache_mb: 500 }
+    }
+}
+
+impl Limits {
+    fn cache_bytes(&self) -> u64 {
+        self.cache_mb.saturating_mul(1 << 20)
+    }
+}
+
+fn limits(app: &AppHandle) -> Limits {
+    *app.state::<AppState>().limits.lock().unwrap()
 }
 
 /// Runs `f` on the project's undo history, then refreshes the menu and the UI.
@@ -56,7 +86,7 @@ fn with_history<T>(app: &AppHandle, root: &Path, f: impl FnOnce(&mut History) ->
     let (result, status) = {
         let state = app.state::<AppState>();
         let _one_at_a_time = state.history.lock().unwrap_or_else(|e| e.into_inner());
-        match History::load(root) {
+        match History::load(root, limits(app).steps) {
             Ok(mut h) => {
                 let result = f(&mut h);
                 (result, h.status())
@@ -73,6 +103,15 @@ fn with_history<T>(app: &AppHandle, root: &Path, f: impl FnOnce(&mut History) ->
 
 /// Undo and redo say what they would change: `Undo "wall 2.2 → 2.4"`.
 fn publish_history(app: &AppHandle, status: &Status, error: Option<String>) {
+    {
+        let state = app.state::<AppState>();
+        let mut published = state.published.lock().unwrap();
+        let now = Some((status.clone(), error.clone()));
+        if *published == now {
+            return;
+        }
+        *published = now;
+    }
     if let Some(m) = app.try_state::<MenuState>() {
         let set = |item: &MenuItem<Wry>, text: String, enabled: bool| {
             let _ = item.set_text(text);
@@ -84,7 +123,8 @@ fn publish_history(app: &AppHandle, status: &Status, error: Option<String>) {
     }
     let _ = app.emit(
         "history-changed",
-        json!({"undo": status.undo, "redo": status.redo, "back_to_working": status.back_to_working, "error": error}),
+        json!({"undo": status.undo, "redo": status.redo, "back_to_working": status.back_to_working,
+               "steps": status.steps, "pos": status.pos, "error": error}),
     );
 }
 
@@ -227,7 +267,7 @@ async fn engine_info(app: AppHandle) -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn open_project(app: AppHandle, path: String) -> Result<Value, String> {
+async fn open_project(app: AppHandle, path: String, limits: Option<Limits>) -> Result<Value, String> {
     blocking(move || {
         let root = clean_path(Path::new(&path))?;
         // Not through the engine: opening a project shouldn't wait for build123d to import
@@ -237,9 +277,13 @@ async fn open_project(app: AppHandle, path: String) -> Result<Value, String> {
             return Err(msg);
         }
         let state = app.state::<AppState>();
+        if let Some(l) = limits {
+            *state.limits.lock().unwrap() = l; // before anything is pruned to them
+        }
         *state.watcher.lock().unwrap() = None; // stop watching the previous project
         set_project(&app, Some(root.clone()));
         // Undo is an extra: a project whose history can't be read still opens (the UI logs why)
+        *state.published.lock().unwrap() = None; // the UI may be new (a reloaded window): tell it everything
         let _ = with_history(&app, &root, |h| h.begin_session(history::now_ms()));
         *state.watcher.lock().unwrap() = Some(start_watcher(&app, &root)?);
         set_project_menu(&app, true);
@@ -373,11 +417,15 @@ async fn build(app: AppHandle) -> Result<Value, String> {
         let state_id = |app: &AppHandle| with_history(app, &root, |h| h.state_id()).ok();
         let before = state_id(&app);
         let res = engine_request(&app, json!({"op": "build", "project": root, "quality": "coarse"}), BUILD_TIMEOUT)?;
-        // Remember whether this state builds, unless the files changed under the build
+        // Remember whether this state builds, and the build itself, unless the files changed under it
         if let (Some(before), Some(after)) = (before, state_id(&app)) {
             if before == after {
                 let ran = matches!(res["exit_code"].as_i64(), Some(0 | 1)); // 1: it ran, and has problems
                 let _ = with_history(&app, &root, |h| h.mark_built(&after, ran));
+                let state = app.state::<AppState>();
+                let _one_at_a_time = state.builds.lock().unwrap_or_else(|e| e.into_inner());
+                // Only a cache: a full disk must not fail the build
+                let _ = build_cache::store(&root, &after, &res, limits(&app).cache_bytes());
             }
         }
         Ok(res)
@@ -457,6 +505,38 @@ async fn write_params(app: AppHandle, values: Value, previous: Option<Value>) ->
     .await
 }
 
+/// The cached build of the project's files as they are now, if there is one. The UI shows it while
+/// the real build runs.
+#[tauri::command]
+async fn cached_build(app: AppHandle) -> Result<Option<Value>, String> {
+    blocking(move || {
+        let root = project_root(&app)?;
+        if limits(&app).cache_mb == 0 {
+            return Ok(None);
+        }
+        let state_id = with_history(&app, &root, |h| h.state_id())?;
+        let state = app.state::<AppState>();
+        let _one_at_a_time = state.builds.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(build_cache::find(&root, &state_id))
+    })
+    .await
+}
+
+/// Preferences changed: apply them to the open project.
+#[tauri::command]
+async fn set_limits(app: AppHandle, limits: Limits) -> Result<(), String> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        *state.limits.lock().unwrap() = limits;
+        if let Ok(root) = project_root(&app) {
+            let _one_at_a_time = state.builds.lock().unwrap_or_else(|e| e.into_inner());
+            build_cache::prune(&root, limits.cache_bytes());
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// How the undo history describes a parameter change.
 fn param_cause(changed: &Value, previous: Option<&Value>) -> Cause {
     let show = |v: &Value| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
@@ -469,17 +549,18 @@ fn param_cause(changed: &Value, previous: Option<&Value>) -> Cause {
     }
 }
 
-/// Undo, redo, or go back to the last state that built (Edit menu). Puts the project's files back;
+/// Undo, redo, go back to the last state that built (Edit menu) or to any step (History pane). Puts the project's files back;
 /// the watcher then sees the change and the UI rebuilds. Null if there is nothing to do.
 #[tauri::command]
-async fn history_go(app: AppHandle, to: String) -> Result<Option<Moved>, String> {
+async fn history_go(app: AppHandle, to: String, id: Option<u64>) -> Result<Option<Moved>, String> {
     blocking(move || {
         let root = project_root(&app)?;
-        let to = match to.as_str() {
-            "undo" => Move::Undo,
-            "redo" => Move::Redo,
-            "back_to_working" => Move::BackToWorking,
-            _ => return Err(format!("Unknown history move {to}")),
+        let to = match (to.as_str(), id) {
+            ("undo", _) => Move::Undo,
+            ("redo", _) => Move::Redo,
+            ("back_to_working", _) => Move::BackToWorking,
+            ("jump", Some(id)) => Move::Jump(id),
+            (to, _) => return Err(format!("Unknown history move {to}")),
         };
         with_history(&app, &root, |h| h.go(to, history::now_ms()))
     })
@@ -551,8 +632,11 @@ fn build_menu(app: &tauri::App) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
     let edit = edit.undo().redo().separator().cut().copy().paste().select_all().separator();
     let edit = edit.item(&prefs).build()?;
+    // The UI shows its own shortcut for this (Ctrl+Shift+H): see above
+    let history = MenuItemBuilder::with_id("toggle_history", "Show or Hide &History").build(app)?;
+    let view = SubmenuBuilder::new(app, "&View").item(&history).build()?;
     let help = SubmenuBuilder::new(app, "&Help").item(&updates).separator().item(&about).build()?;
-    let menu = MenuBuilder::new(app).items(&[&file, &edit, &help]).build()?;
+    let menu = MenuBuilder::new(app).items(&[&file, &edit, &view, &help]).build()?;
     app.set_menu(menu)?;
     app.manage(MenuState { close_project: close, undo, redo, back_to_working });
     app.on_menu_event(|app, event| match event.id().as_ref() {
@@ -653,6 +737,9 @@ fn read_file(app: AppHandle, path: String) -> Result<String, String> {
 
 #[tauri::command]
 fn load_asset(app: AppHandle, path: String) -> Result<tauri::ipc::Response, String> {
+    if let Some(id) = path.strip_prefix(build_cache::PREFIX) {
+        return build_cache::load(&project_root(&app)?, id).map(tauri::ipc::Response::new);
+    }
     let p = resolve_in_project(&app, &path)?;
     let bytes = std::fs::read(&p).map_err(|e| format!("{path}: {e}"))?;
     Ok(tauri::ipc::Response::new(bytes))
@@ -681,6 +768,8 @@ pub fn run() {
             load_asset,
             write_params,
             history_go,
+            cached_build,
+            set_limits,
             write_selection,
             reveal_folder,
             list_profiles,
@@ -701,6 +790,9 @@ pub fn run() {
                 watcher: Mutex::new(None),
                 bridge: bridge::start(app.handle()),
                 history: Mutex::new(()),
+                builds: Mutex::new(()),
+                limits: Mutex::new(Limits::default()),
+                published: Mutex::new(None),
             });
             build_menu(app)?;
             Ok(())

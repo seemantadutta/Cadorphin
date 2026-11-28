@@ -160,7 +160,7 @@ A long-lived worker for the desktop app. Importing build123d takes about 3 s, so
 - It writes one line per request on stdout: `{"id": 1, "result": {...}}`. The result is the same JSON the matching command prints with `--json`. If the request itself is malformed, it writes `{"id": 1, "error": "..."}` instead.
 - The first line it writes is `{"ready": true, "cadkit": "...", "build123d": "...", "startup_ms": ...}`.
 - It handles requests one at a time. Project modules are reloaded for every request, so edits to `model.py` and helper modules always take effect.
-- If no file in the project folder changed since the last request (outside `.cad/`, `__pycache__/`, `.git/` and virtual environments), it reuses that run's bodies instead of running `model.py` again, and the result has `"model_reused": true`. Small files are compared by content, large ones by size and modification time. This assumes `build()` depends only on files in the project folder.
+- If the project folder is exactly as it was in one of the last 5 model runs (outside `.cad/`, `__pycache__/`, `.git/` and virtual environments), it reuses that run's bodies instead of running `model.py` again, and the result has `"model_reused": true`. Small files are compared by content, large ones by size and modification time. This assumes `build()` depends only on files in the project folder.
 - A request with a `"cadkit"` field naming another version gets `{"result": {"fallback": "..."}}`: the CLI then runs the model itself.
 - The caller enforces timeouts by killing the process.
 - It exits on `shutdown` or when stdin closes.

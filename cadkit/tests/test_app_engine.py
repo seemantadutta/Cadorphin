@@ -98,6 +98,12 @@ def test_serve_reuses_the_last_run_while_project_files_are_unchanged(make_projec
         r = s.ask(op="build", project=str(root))["result"]
         assert "model_reused" not in r and r["bodies"][0]["bbox"] == [12.0, 12.0, 12.0]
 
+        # Going back to an earlier state (undo) reuses that run
+        (root / "params.toml").write_text("size = 10\n", encoding="utf-8")
+        r = s.ask(op="build", project=str(root))["result"]
+        assert r["model_reused"] and r["bodies"][0]["bbox"] == [10.0, 10.0, 10.0]
+        assert r["bodies"][0]["fingerprint"] == first["bodies"][0]["fingerprint"]
+
         # Edits under .cad (the engine's own output) don't count
         (root / ".cad" / "selection.json").write_text("{}")
         assert s.ask(op="build", project=str(root))["result"]["model_reused"]
