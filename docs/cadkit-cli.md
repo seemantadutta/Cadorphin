@@ -180,3 +180,23 @@ def build(p):
 - `p` gives access to `params.toml` as `p.name` or `p["name"]`.
 - `Body.material` defaults to `[materials] default` in `project.toml`. `Body.color` is `#RRGGBB`.
 - The project folder is on `sys.path`, so `model.py` can import helpers such as `boards/`.
+- `build()` should depend only on files in the project folder (not the time, random numbers or files elsewhere): the app's engine reuses the last run when no project file changed.
+
+### Caching slow functions: `@cached`
+
+```python
+from cadkit import Body, cached
+
+@cached
+def lettering(text, size, depth):
+    ...  # slow: text, threads, many fillets
+```
+
+A `@cached` function's result is reused until something it depends on changes:
+- **Its arguments.** Numbers, strings, None, enums, lists, tuples, dicts, sets and objects of the project's own simple classes are compared by value; build123d shapes by exact geometry; vectors, locations, planes and axes by their numbers; `Body` by geometry, colour and material. With any other argument the function runs uncached and the log says `cadkit: <name> ran uncached: ...`.
+- **The parameters it reads.** A `Params` argument (`p`) counts only the parameters the function, and every function it calls, actually reads. Changing `wall` reruns the cached functions that read `p.wall` and no others.
+- **The code it uses.** Its own bytecode, plus every function and value from the project it refers to, followed transitively. Editing a helper it calls reruns it; editing an unrelated function doesn't. If it uses a project class or module, or imports one inside the function, any edit to the project's Python files reruns it. If it uses a global that can't be compared, it runs uncached. Line numbers don't count, so moving code around doesn't either. Library code is covered by the cadkit, build123d and Python versions in the key.
+
+Results can be build123d shapes (restored as their topology class: a `Text` comes back as a `Sketch`, a `Box` as a `Part`), `Body`, vectors, locations, planes, axes, plain values, and lists, tuples or dicts of those. Each call returns its own copy, so moving a result in place can't change the cache. Results live in memory in the app's engine and in `.cad/cache/fn/` (the 200–300 most recently used), so the CLI and the next session reuse them too.
+
+Use it only for functions whose result depends on nothing but their arguments and the project's code. A function that reads a file, uses random numbers or reads a global that changes at run time would return stale results. Set `CADKIT_NO_FN_CACHE=1` to run everything uncached, for example to rule the cache out while debugging.

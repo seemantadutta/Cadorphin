@@ -124,8 +124,11 @@ def _run_model(project: Project) -> dict[str, Body]:
     except ParamError as e:
         raise ScriptError(str(e)) from None
 
+    from . import fncache
+
     _forget_project_modules(project.root)  # a long-lived worker (cadkit serve) must see fresh edits
     sys.path.insert(0, str(project.root))  # so model.py can import boards/ and helpers
+    fncache.set_project(project.root)  # where @cached keeps results, and which code is the project's
     try:
         spec = importlib.util.spec_from_file_location("model", project.model_path)
         module = importlib.util.module_from_spec(spec)
@@ -142,6 +145,7 @@ def _run_model(project: Project) -> dict[str, Body]:
         raise ScriptError(_format_script_traceback(e, project.root)) from None
     finally:
         sys.path.remove(str(project.root))
+        fncache.set_project(None)
 
     from .cache import fingerprint
 
