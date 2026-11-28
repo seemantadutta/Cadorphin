@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import subprocess
 import sys
 import uuid
@@ -46,6 +47,8 @@ def print_result(res: dict[str, Any], out: Out) -> None:
         return
     if "script_ms" in res:
         out.p(f"{out.ok} Script ran in {res['script_ms'] / 1000:.1f} s")
+    elif res.get("model_reused"):
+        out.p(f"{out.ok} Project files unchanged since the engine's last run: reused its bodies")
     for e in res["errors"]:
         out.p(f"{out.err} {e}" if "\n" not in e else f"{out.err} Script error:\n{e}")
     if res["bodies"]:
@@ -101,12 +104,9 @@ def run_worker(req: dict[str, Any], timeout: float) -> dict[str, Any]:
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env,
         )
     except subprocess.TimeoutExpired as e:
-        return {
-            "ok": False, "op": req["op"], "timeout": True, "exit_code": EXIT_TIMEOUT,
-            "bodies": [], "problems": [], "files": [], "notes": [],
-            "errors": [f"Timed out after {timeout:g} s (model.py took too long; raise it with --timeout)"],
-            "log": (e.stdout or "") if isinstance(e.stdout, str) else "",
-        }
+        res = _timeout_result(req, timeout)
+        res["log"] = (e.stdout or "") if isinstance(e.stdout, str) else ""
+        return res
     finally:
         req_path.unlink(missing_ok=True)
     try:
@@ -121,6 +121,75 @@ def run_worker(req: dict[str, Any], timeout: float) -> dict[str, Any]:
     log = "\n".join(l for l in (proc.stdout + proc.stderr).splitlines() if "cannot open font" not in l)
     res["log"] = log.strip()
     return res
+
+
+# ---------------------------------------------------------------- the desktop app's engine
+
+APP_FILE = "engine.json"
+CONNECT_TIMEOUT_S = 1.0
+QUEUE_ALLOWANCE_S = 120.0  # the app may be in the middle of its own build or full check
+
+
+def via_app(req: dict[str, Any], timeout: float) -> dict[str, Any] | None:
+    """Run the request in the desktop app's engine, if the app has this project open.
+
+    The app's engine has build123d imported already and usually has just run this model for its
+    own rebuild, so the answer comes back in about a second instead of a fresh run. The app
+    writes .cad/engine.json (port and token) while the project is open. Returns None whenever the
+    app can't take the request, and the caller runs the model itself as before.
+    """
+    if os.environ.get("CADKIT_NO_APP", "") not in ("", "0"):
+        return None
+    try:
+        info = json.loads((Path(req["project"]) / ".cad" / APP_FILE).read_text(encoding="utf-8"))
+        port, token = int(info["port"]), str(info["token"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    msg = {"token": token, "timeout": timeout, "request": {**req, "cadkit": __version__}}
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=CONNECT_TIMEOUT_S)
+    except OSError:
+        return None  # the app closed or crashed and left the file behind
+    with sock:
+        try:
+            sock.sendall((json.dumps(msg) + "\n").encode("utf-8"))
+        except OSError:
+            return None
+        sock.settimeout(timeout + QUEUE_ALLOWANCE_S)
+        buf = b""
+        try:
+            while not buf.endswith(b"\n"):
+                chunk = sock.recv(1 << 16)
+                if not chunk:
+                    break
+                buf += chunk
+        except TimeoutError:
+            return _timeout_result(req, timeout + QUEUE_ALLOWANCE_S)
+        except OSError:
+            return None
+    try:
+        answer = json.loads(buf)
+    except ValueError:
+        return None
+    res = answer.get("result") if isinstance(answer, dict) else None
+    if not isinstance(res, dict) or "fallback" in res or "exit_code" not in res:
+        return None
+    res.setdefault("notes", []).insert(0, "Ran in the Cadorphin app's engine")
+    return res
+
+
+def _timeout_result(req: dict[str, Any], timeout: float) -> dict[str, Any]:
+    return {
+        "ok": False, "op": req["op"], "timeout": True, "exit_code": EXIT_TIMEOUT,
+        "bodies": [], "problems": [], "files": [], "notes": [],
+        "errors": [f"Timed out after {timeout:g} s (model.py took too long; raise it with --timeout)"],
+    }
+
+
+def run(req: dict[str, Any], timeout: float) -> dict[str, Any]:
+    """In the open app's engine if possible, otherwise in a worker subprocess."""
+    req = {**req, "project": str(Path(req["project"]).resolve())}
+    return via_app(req, timeout) or run_worker(req, timeout)
 
 
 def _emit(res: dict[str, Any], as_json: bool) -> int:
@@ -138,19 +207,19 @@ def _emit(res: dict[str, Any], as_json: bool) -> int:
 
 def cmd_build(a: argparse.Namespace) -> int:
     req = {"op": "build", "project": a.path, "quality": a.quality}
-    return _emit(run_worker(req, a.timeout), a.json)
+    return _emit(run(req, a.timeout), a.json)
 
 
 def cmd_check(a: argparse.Namespace) -> int:
     req = {"op": "check", "project": a.path, "level": "full" if a.full else "fast"}
-    return _emit(run_worker(req, a.timeout), a.json)
+    return _emit(run(req, a.timeout), a.json)
 
 
 def cmd_export(a: argparse.Namespace) -> int:
     bodies = [b.strip() for b in a.bodies.split(",") if b.strip()] if a.bodies else None
     req = {"op": "export", "project": a.path, "format": a.format, "out": a.out, "force": a.force, "cwd": os.getcwd(),
            "bodies": bodies}
-    return _emit(run_worker(req, a.timeout), a.json)
+    return _emit(run(req, a.timeout), a.json)
 
 
 def cmd_new(a: argparse.Namespace) -> int:

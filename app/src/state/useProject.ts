@@ -339,10 +339,34 @@ export function useProject() {
     });
   }, [backend, log, patch, rebuild]);
 
-  // On startup, once the engine is up: open the project given at launch, else the last one.
+  // A terminal `cadkit check` (usually the agent's) ran in our engine: say so in the log.
+  useEffect(() => {
+    return backend.onAgentRun((run) => {
+      const what = `cadkit ${run.op}${run.level === "full" ? " --full" : ""}`;
+      if (run.running) {
+        log("info", `Agent: running ${what}`);
+        return;
+      }
+      const secs = run.duration_ms != null ? ` in ${(run.duration_ms / 1000).toFixed(1)} s` : "";
+      const errors = run.problems?.filter((p) => p.severity === "error").length ?? 0;
+      const warnings = (run.problems?.length ?? 0) - errors;
+      const outcome =
+        run.exit_code === 2 || run.exit_code === 3
+          ? "failed"
+          : errors || warnings
+            ? [errors && `${errors} problem${errors === 1 ? "" : "s"}`, warnings && `${warnings} warning${warnings === 1 ? "" : "s"}`]
+                .filter(Boolean)
+                .join(" and ")
+            : "no problems";
+      log("info", `Agent: ${what} finished${secs}: ${outcome}${run.model_reused ? " (reused the last build)" : ""}`);
+    });
+  }, [backend, log]);
+
+  // On startup: open the project given at launch, else the last one. Without waiting for the
+  // engine: the last build shows at once, and the first rebuild waits for the engine itself.
   const reopened = useRef(false);
   useEffect(() => {
-    if (reopened.current || !state.engine) return;
+    if (reopened.current) return;
     reopened.current = true;
     backend
       .initialProject()
@@ -356,7 +380,7 @@ export function useProject() {
         }
       })
       .finally(() => patch({ starting: false }));
-  }, [backend, state.engine, openProject, patch]);
+  }, [backend, openProject, patch]);
 
   return { state, recent, openProject, closeProject, createProject, forgetRecent, rebuild, runCheck, setParam, setPrinter, log };
 }

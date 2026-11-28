@@ -60,7 +60,65 @@ def _forget_project_modules(root: Path) -> None:
     importlib.invalidate_caches()
 
 
+# A long-lived worker (cadkit serve) sets this: a request whose project files are unchanged since
+# the last run reuses that run's bodies instead of running model.py again. It assumes that a
+# model depends only on the files in its project folder, which is what the agent rules ask for.
+REUSE_RUNS = False
+_last_run: tuple[str, dict[str, Body], Any] | None = None
+
+INPUT_SKIP_DIRS = {".cad", "__pycache__", ".git", ".venv", "venv", "node_modules", ".pytest_cache"}
+MAX_INPUT_FILES = 2000
+HASH_CONTENT_BELOW = 1 << 20
+
+
+def inputs_key(root: Path) -> str | None:
+    """Hash of everything in the project folder a model could read (None: too many files to tell).
+
+    Small files are hashed by content, large ones (board STEP files) by size and modification time.
+    """
+    import hashlib
+
+    from . import __version__
+
+    h = hashlib.blake2b(digest_size=16)
+    h.update(__version__.encode())
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in INPUT_SKIP_DIRS)
+        for f in sorted(filenames):
+            count += 1
+            if count > MAX_INPUT_FILES:
+                return None
+            path = os.path.join(dirpath, f)
+            try:
+                st = os.stat(path)
+                h.update(os.path.relpath(path, root).encode("utf-8", "surrogatepass") + b"|")
+                if st.st_size < HASH_CONTENT_BELOW:
+                    with open(path, "rb") as fh:
+                        h.update(fh.read())
+                else:
+                    h.update(f"{st.st_size}:{st.st_mtime_ns}".encode())
+            except OSError:
+                h.update(b"?")
+    return h.hexdigest()
+
+
 def run_model(project: Project) -> dict[str, Body]:
+    global _last_run
+    key = inputs_key(project.root) if REUSE_RUNS else None
+    if key is not None and _last_run is not None and _last_run[0] == key:
+        run_model.reused = True
+        run_model.params = _last_run[2]
+        return _last_run[1]
+    run_model.reused = False
+    _last_run = None
+    bodies = _run_model(project)
+    if key is not None:
+        _last_run = (key, bodies, run_model.params)
+    return bodies
+
+
+def _run_model(project: Project) -> dict[str, Body]:
     try:
         params = load_params(project.root / "params.toml")
     except ParamError as e:
@@ -341,7 +399,10 @@ def execute(req: dict[str, Any]) -> dict[str, Any]:
         res["problems"].append(Problem("error", "script_error", str(e).splitlines()[-1]).to_json())
         res["exit_code"] = EXIT_SCRIPT_ERROR
     else:
-        res["script_ms"] = round((time.perf_counter() - t_script) * 1000)
+        if getattr(run_model, "reused", False):
+            res["model_reused"] = True  # project files unchanged since the last run: its bodies were reused
+        else:
+            res["script_ms"] = round((time.perf_counter() - t_script) * 1000)
         try:
             OPS[req["op"]](project, bodies, req, res)
         except Exception as e:  # noqa: BLE001

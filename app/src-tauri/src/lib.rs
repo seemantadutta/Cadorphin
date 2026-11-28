@@ -1,6 +1,7 @@
 //! Cadorphin desktop shell. The Rust side only orchestrates: it runs the cadkit engine,
 //! watches the project folder and serves files to the UI. All CAD work happens in cadkit.
 
+mod bridge;
 mod engine;
 mod reaper;
 mod terminal;
@@ -39,6 +40,21 @@ struct AppState {
     engine: Mutex<Option<Engine>>,
     project: Mutex<Option<PathBuf>>,
     watcher: Mutex<Option<Debouncer<RecommendedWatcher>>>,
+    /// Where terminal `cadkit` runs reach the engine (see bridge.rs).
+    bridge: Option<bridge::Bridge>,
+}
+
+/// Makes `root` the open project (None: no project) and moves `.cad/engine.json` along with it.
+fn set_project(app: &AppHandle, root: Option<PathBuf>) {
+    let state = app.state::<AppState>();
+    let mut project = state.project.lock().unwrap();
+    if let (Some(b), Some(old)) = (&state.bridge, project.as_ref()) {
+        bridge::withdraw(b, old);
+    }
+    if let (Some(b), Some(new)) = (&state.bridge, root.as_ref()) {
+        bridge::advertise(b, new);
+    }
+    *project = root;
 }
 
 /// Canonicalize, then drop Windows' `\\?\` prefix so paths stay readable and Python-friendly.
@@ -164,7 +180,7 @@ async fn open_project(app: AppHandle, path: String) -> Result<Value, String> {
         }
         let state = app.state::<AppState>();
         *state.watcher.lock().unwrap() = None; // stop watching the previous project
-        *state.project.lock().unwrap() = Some(root.clone());
+        set_project(&app, Some(root.clone()));
         *state.watcher.lock().unwrap() = Some(start_watcher(&app, &root)?);
         set_project_menu(&app, true);
         Ok(info)
@@ -177,7 +193,7 @@ async fn open_project(app: AppHandle, path: String) -> Result<Value, String> {
 fn close_project(app: AppHandle) {
     let state = app.state::<AppState>();
     *state.watcher.lock().unwrap() = None;
-    *state.project.lock().unwrap() = None;
+    set_project(&app, None);
     set_project_menu(&app, false);
 }
 
@@ -572,6 +588,7 @@ pub fn run() {
                 engine: Mutex::new(None),
                 project: Mutex::new(None),
                 watcher: Mutex::new(None),
+                bridge: bridge::start(app.handle()),
             });
             build_menu(app)?;
             Ok(())
@@ -581,6 +598,7 @@ pub fn run() {
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 app.state::<Terminals>().close_all(); // don't leave shells (or agents) running
+                set_project(app, None); // and don't send terminal cadkit runs to a closed app
             }
         });
 }

@@ -7,6 +7,7 @@
 - `path` is the project folder (default: the current folder). It must contain `model.py`.
 - `--json` prints one JSON object instead of text.
 - `--timeout SECONDS` (default 30, or the `CADKIT_TIMEOUT` environment variable). `model.py` runs in a separate worker process, which is killed when the time runs out.
+- **When the Cadorphin app has the project open**, `build`, `check` and `export` run in the app's engine instead of a new worker process (the result's notes say "Ran in the Cadorphin app's engine"). The engine has build123d loaded already, and if no project file changed since it last ran the model (usually the app's own rebuild), it reuses those bodies (`"model_reused": true`). A check after an edit then takes about as long as the app's rebuild, and well under a second after that. The app writes `.cad/engine.json` (a local port and a random token) while the project is open. If the app isn't running, is closed, has another project open or runs a different cadkit version, the command runs its own worker as before. Set `CADKIT_NO_APP=1` to always run your own.
 - Exit codes:
 
 | Code | Meaning |
@@ -159,6 +160,8 @@ A long-lived worker for the desktop app. Importing build123d takes about 3 s, so
 - It writes one line per request on stdout: `{"id": 1, "result": {...}}`. The result is the same JSON the matching command prints with `--json`. If the request itself is malformed, it writes `{"id": 1, "error": "..."}` instead.
 - The first line it writes is `{"ready": true, "cadkit": "...", "build123d": "...", "startup_ms": ...}`.
 - It handles requests one at a time. Project modules are reloaded for every request, so edits to `model.py` and helper modules always take effect.
+- If no file in the project folder changed since the last request (outside `.cad/`, `__pycache__/`, `.git/` and virtual environments), it reuses that run's bodies instead of running `model.py` again, and the result has `"model_reused": true`. Small files are compared by content, large ones by size and modification time. This assumes `build()` depends only on files in the project folder.
+- A request with a `"cadkit"` field naming another version gets `{"result": {"fallback": "..."}}`: the CLI then runs the model itself.
 - The caller enforces timeouts by killing the process.
 - It exits on `shutdown` or when stdin closes.
 
