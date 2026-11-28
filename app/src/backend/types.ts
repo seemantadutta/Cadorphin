@@ -31,6 +31,20 @@ export interface PrinterProfile {
 /** Ids the native menu sends (app/src-tauri/src/lib.rs, build_menu). */
 export type MenuId = "new" | "open" | "close" | "export" | "preferences" | "about" | "check_updates";
 
+/**
+ * A `cadkit build/check/export` from a terminal (usually the agent) that ran in the app's engine.
+ * Sent when it starts (`running`) and when it ends.
+ */
+export interface AgentRun {
+  op: "build" | "check" | "export";
+  level?: string;
+  running: boolean;
+  exit_code?: number;
+  duration_ms?: number;
+  model_reused?: boolean;
+  problems?: Problem[];
+}
+
 /** A newer Cadorphin release, from the updater. */
 export interface AppUpdate {
   version: string;
@@ -99,6 +113,8 @@ export interface BodyInfo {
   glb?: string;
   /** Face and edge descriptions for point-and-fix (cadkit/topology.py). */
   topo?: string;
+  /** Hash of the body's exact geometry: unchanged between builds means the same viewer files. */
+  fingerprint?: string;
 }
 
 /** Output of `cadkit build --json` (also written to .cad/manifest.json). */
@@ -168,6 +184,8 @@ export interface Backend {
   /** Re-reads the open project's info (parameters, files) after a change. */
   projectInfo(): Promise<ProjectInfo>;
   onFileChanged(cb: (paths: string[]) => void): Unsubscribe;
+  /** Terminal cadkit runs handled by the app's engine. */
+  onAgentRun(cb: (run: AgentRun) => void): Unsubscribe;
   build(): Promise<BuildManifest>;
   check(level: "fast" | "full"): Promise<CheckReport>;
   /** `force` exports even when the checks find errors. `bodies` limits the export to those bodies (default: all). */

@@ -84,4 +84,4 @@ def test_stale_viewer_files_are_removed(make_project, cli):
     (root / "model.py").write_text(PLATE.replace('"plate"', '"base"'), encoding="utf-8")
     cli("build", str(root))
     out = root / ".cad" / "out"
-    assert sorted(p.name for p in out.iterdir()) == ["base.glb", "base.topo.json"]
+    assert sorted(p.name for p in out.iterdir()) == ["base.glb", "base.key", "base.topo.json"]

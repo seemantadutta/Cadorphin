@@ -217,6 +217,10 @@ export class MockBackend implements Backend {
     return profile;
   }
 
+  onAgentRun(): Unsubscribe {
+    return () => {}; // no terminals run cadkit in the browser preview
+  }
+
   onMenu(): Unsubscribe {
     return () => {}; // no native menu in the browser preview; Ctrl+, still opens Preferences
   }

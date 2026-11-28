@@ -89,6 +89,34 @@ fn setup_hint(python: &PythonCmd) -> String {
     )
 }
 
+/// Runs `cadkit <args> --json` in its own short-lived Python and returns the JSON it prints.
+/// For requests that only read project files (`info`): cadkit answers them without importing
+/// build123d, in about 0.2 s, so they needn't wait for the engine to start or finish a build.
+pub fn quick(python: &PythonCmd, args: &[&str]) -> Result<Value, String> {
+    let mut cmd = Command::new(&python.program);
+    if python.bundled {
+        cmd.args(["-E", "-s"]);
+    }
+    cmd.args(["-m", "cadkit"])
+        .args(args)
+        .arg("--json")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().map_err(|e| format!("Could not run cadkit: {e}. {}", setup_hint(python)))?;
+    serde_json::from_slice(&out.stdout).map_err(|_| {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let tail: String = err.chars().rev().take(STDERR_TAIL).collect::<Vec<_>>().into_iter().rev().collect();
+        format!("cadkit {} failed. {}\n\n{tail}", args.join(" "), setup_hint(python))
+    })
+}
+
 impl Engine {
     pub fn start(python: &PythonCmd) -> Result<Self, String> {
         let mut cmd = Command::new(&python.program);

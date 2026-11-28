@@ -6,6 +6,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 
 import type {
+  AgentRun,
   AppUpdate,
   Backend,
   BuildManifest,
@@ -109,6 +110,10 @@ export class TauriBackend implements Backend {
 
   onFileChanged(cb: (paths: string[]) => void): Unsubscribe {
     return subscribe<string[]>("files-changed", cb);
+  }
+
+  onAgentRun(cb: (run: AgentRun) => void): Unsubscribe {
+    return subscribe<AgentRun>("agent-run", cb);
   }
 
   onMenu(cb: (id: MenuId) => void): Unsubscribe {

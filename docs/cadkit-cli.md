@@ -7,6 +7,7 @@
 - `path` is the project folder (default: the current folder). It must contain `model.py`.
 - `--json` prints one JSON object instead of text.
 - `--timeout SECONDS` (default 30, or the `CADKIT_TIMEOUT` environment variable). `model.py` runs in a separate worker process, which is killed when the time runs out.
+- **When the Cadorphin app has the project open**, `build`, `check` and `export` run in the app's engine instead of a new worker process (the result's notes say "Ran in the Cadorphin app's engine"). The engine has build123d loaded already, and if no project file changed since it last ran the model (usually the app's own rebuild), it reuses those bodies (`"model_reused": true`). A check after an edit then takes about as long as the app's rebuild, and well under a second after that. The app writes `.cad/engine.json` (a local port and a random token) while the project is open. If the app isn't running, is closed, has another project open or runs a different cadkit version, the command runs its own worker as before. Set `CADKIT_NO_APP=1` to always run your own.
 - Exit codes:
 
 | Code | Meaning |
@@ -26,7 +27,7 @@ Creates a project from a template. The folder must be new or empty. It generates
 
 ## `cadkit build [path] [--quality coarse|fine]`
 
-Runs `model.py` and writes one GLB per valid body to `.cad/out/<body>.glb`, plus `.cad/manifest.json`. Each GLB carries a `_FACE_ID` vertex attribute, and `.cad/out/<body>.topo.json` describes its faces, edges and holes, for the app's point-and-fix (see [architecture.md](architecture.md#point-and-fix)). GLBs from bodies that no longer exist are deleted. The manifest is written even when the script fails, so the app can show the error.
+Runs `model.py` and writes one GLB per valid body to `.cad/out/<body>.glb`, plus `.cad/manifest.json`. Each GLB carries a `_FACE_ID` vertex attribute, and `.cad/out/<body>.topo.json` describes its faces, edges and holes, for the app's point-and-fix (see [architecture.md](architecture.md#point-and-fix)). GLBs from bodies that no longer exist are deleted, and a body whose geometry, colour and mesh settings are unchanged keeps its files (`.cad/out/<body>.key` records what they were made from). Each body in the result has a `fingerprint`, a hash of its exact geometry. The manifest is written even when the script fails, so the app can show the error.
 
 ```json
 {
@@ -60,7 +61,9 @@ Runs `model.py` and writes one GLB per valid body to `.cad/out/<body>.glb`, plus
   - Thinner than the nozzle over 3 mm or more: an error, because that wall will not print.
   - A smaller region thinner than the nozzle (a sliver where two curves meet, say) is a warning: the slicer simply leaves it out.
 - **Small features.** Holes narrower than two nozzle widths may close up, and pins that thin may not print. Both are warnings.
-- **Renders.** `iso`, `top`, `front` and `right` views of all bodies, plus `section`: a front view cut through the middle, with the cut faces in red. They are written to `.cad/renders/*.png` (800 x 600), replacing the previous ones, and listed in `renders`. They are drawn in software, so they work without a display.
+- **Renders.** `iso`, `top`, `front` and `right` views of all bodies, plus `section`: a front view cut through the middle, with the cut faces in red. They are written to `.cad/renders/*.png` (800 x 600), replacing the previous ones, and listed in `renders`. They are drawn in software, so they work without a display. When no body changed since the last full check, the existing renders are kept.
+
+Results for bodies whose geometry didn't change since an earlier run are reused from `.cad/cache/` (see [architecture.md](architecture.md#the-rebuild-loop-m2)). Deleting that folder is always safe.
 
 The minimum wall comes from the printer profile (`defaults.min_wall_mm`, else 1.2 mm), and the nozzle is 0.4 mm if the profile lists it, else its smallest. A project can override both in `project.toml`:
 
@@ -157,6 +160,8 @@ A long-lived worker for the desktop app. Importing build123d takes about 3 s, so
 - It writes one line per request on stdout: `{"id": 1, "result": {...}}`. The result is the same JSON the matching command prints with `--json`. If the request itself is malformed, it writes `{"id": 1, "error": "..."}` instead.
 - The first line it writes is `{"ready": true, "cadkit": "...", "build123d": "...", "startup_ms": ...}`.
 - It handles requests one at a time. Project modules are reloaded for every request, so edits to `model.py` and helper modules always take effect.
+- If no file in the project folder changed since the last request (outside `.cad/`, `__pycache__/`, `.git/` and virtual environments), it reuses that run's bodies instead of running `model.py` again, and the result has `"model_reused": true`. Small files are compared by content, large ones by size and modification time. This assumes `build()` depends only on files in the project folder.
+- A request with a `"cadkit"` field naming another version gets `{"result": {"fallback": "..."}}`: the CLI then runs the model itself.
 - The caller enforces timeouts by killing the process.
 - It exits on `shutdown` or when stdin closes.
 
@@ -175,3 +180,23 @@ def build(p):
 - `p` gives access to `params.toml` as `p.name` or `p["name"]`.
 - `Body.material` defaults to `[materials] default` in `project.toml`. `Body.color` is `#RRGGBB`.
 - The project folder is on `sys.path`, so `model.py` can import helpers such as `boards/`.
+- `build()` should depend only on files in the project folder (not the time, random numbers or files elsewhere): the app's engine reuses the last run when no project file changed.
+
+### Caching slow functions: `@cached`
+
+```python
+from cadkit import Body, cached
+
+@cached
+def lettering(text, size, depth):
+    ...  # slow: text, threads, many fillets
+```
+
+A `@cached` function's result is reused until something it depends on changes:
+- **Its arguments.** Numbers, strings, None, enums, lists, tuples, dicts, sets and objects of the project's own simple classes are compared by value; build123d shapes by exact geometry; vectors, locations, planes and axes by their numbers; `Body` by geometry, colour and material. With any other argument the function runs uncached and the log says `cadkit: <name> ran uncached: ...`.
+- **The parameters it reads.** A `Params` argument (`p`) counts only the parameters the function, and every function it calls, actually reads. Changing `wall` reruns the cached functions that read `p.wall` and no others.
+- **The code it uses.** Its own bytecode, plus every function and value from the project it refers to, followed transitively. Editing a helper it calls reruns it; editing an unrelated function doesn't. If it uses a project class or module, or imports one inside the function, any edit to the project's Python files reruns it. If it uses a global that can't be compared, it runs uncached. Line numbers don't count, so moving code around doesn't either. Library code is covered by the cadkit, build123d and Python versions in the key.
+
+Results can be build123d shapes (restored as their topology class: a `Text` comes back as a `Sketch`, a `Box` as a `Part`), `Body`, vectors, locations, planes, axes, plain values, and lists, tuples or dicts of those. Each call returns its own copy, so moving a result in place can't change the cache. Results live in memory in the app's engine and in `.cad/cache/fn/` (the 200–300 most recently used), so the CLI and the next session reuse them too.
+
+Use it only for functions whose result depends on nothing but their arguments and the project's code. A function that reads a file, uses random numbers or reads a global that changes at run time would return stale results. Set `CADKIT_NO_FN_CACHE=1` to run everything uncached, for example to rule the cache out while debugging.

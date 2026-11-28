@@ -81,16 +81,27 @@ Click a face or edge in the viewer, then tell the agent what to change ("make th
 - **cadkit tags the mesh.** `topology.py` meshes each B-rep face separately and writes the viewer GLB with a `_FACE_ID` on every vertex. Next to it, `<body>.topo.json` describes every face (type, area, centre, normal, radius and axis, concave or convex) and edge (type, length, ends, the two faces it joins, a polyline for drawing). It also recognises holes, including ones split into half-cylinders, and groups identical holes ("1 of 4"). Seam edges are left out.
 - **The viewer picks.** Hover highlights the face or edge under the cursor; an edge within 7 px wins over the face behind it. Click selects, Shift+click adds or removes, Ctrl+drag boxes, Esc clears. A box takes the visible edges fully inside it, or the visible faces if there are none. Edges are drawn from the topology, not guessed from creases.
 - **The agent is told.** On every change the app writes `.cad/selection.json` (geometry, plain-language descriptions, hole groups) and `.cad/selection.png` (the view with the selection highlighted). The next time a terminal gets focus, a one-line reference is pasted into it, once, as a bracketed paste, so it lands in the agent's prompt without being sent. The agent rules tell agents what that reference means.
-- **Ids are per build.** Face and edge ids index `shape.faces()` and `shape.edges()` and change when the model changes, so a rebuild clears the selection, and the agent only ever sees geometry.
+- **Ids are per build of a body.** Face and edge ids index `shape.faces()` and `shape.edges()` and change when the body changes, so a rebuild drops the picks on bodies whose fingerprint changed and keeps the rest. The agent only ever sees geometry.
 
 ## The rebuild loop (M2)
 
 1. The Rust watcher sees a change to `*.py`, `*.toml` or `boards/**`, waits for 300 ms of quiet, then emits `files-changed`. It ignores `.cad/`, `__pycache__/` and `.git/`, so builds can't trigger themselves.
-2. The UI asks for `projectInfo()`, to refresh the parameters and file list, then `build()`. An edit that arrives during a build queues exactly one more build.
-3. Rust forwards the build to the running `cadkit serve` process. It returns the manifest JSON, and the UI loads each body's GLB through `loadAsset()`.
-4. The viewer swaps all bodies at once and keeps the camera where it was. A failed build keeps the last good model on screen and shows the traceback in the Build log.
+2. The UI asks for `projectInfo()`, to refresh the parameters and file list, then `build()`. An edit that arrives during a build queues exactly one more build. `projectInfo()` (like opening a project) runs `cadkit info` in its own short-lived Python rather than the engine: it only reads files, takes about 0.2 s, and so never waits behind a build or for build123d to import.
+3. Rust forwards the build to the running `cadkit serve` process. It returns the manifest JSON, and the UI loads each changed body's GLB through `loadAsset()`. A body whose `fingerprint` and colour match the one on screen is reused as is.
+4. The viewer swaps the changed bodies at once and keeps the camera where it was. A failed build keeps the last good model on screen and shows the traceback in the Build log.
 
-On the enclosure template, a rebuild takes about 0.8 s, about 1.1 s from saving the file to the view updating.
+**Opening a project** shows the last session's build straight away, from `.cad/manifest.json` and the GLBs it lists, while the engine starts and rebuilds. The fresh build then replaces it; unchanged bodies are kept.
+
+**Per-body caching** (`cadkit/cache.py`). Each body gets a fingerprint as soon as `build()` returns: a hash of its exact B-rep, without triangles. Work that depends only on one body (or a pair) is keyed on it, so an edit to one body redoes only that body:
+- **Viewer files:** `<body>.key` next to `<body>.glb` records the fingerprint, colour and mesh settings the files were made from; matching files are kept.
+- **Checks:** solid validity, overlaps (per pair), thin walls and small features are stored in `.cad/cache/results.json` (and in memory in `cadkit serve`), keyed by body name, fingerprint, check settings, cadkit's version and `CACHE_VERSION`. Bump `CACHE_VERSION` when a cached check changes what it returns.
+- **Renders:** `renders.key` records every body's fingerprint and colour; when they all match, the PNGs on disk are kept. Otherwise unchanged bodies' render meshes come from memory.
+
+The model runs on every build whose project files changed, but functions marked `@cached` (`cadkit/fncache.py`) skip their work when their arguments, the parameters they read and the project code they use are unchanged. On a 10-body project, caching the lettering, thread and test-piece functions takes a warm rebuild after a parameter change from 11–14 s to 4–7 s, depending on how many of them read that parameter. When nothing in the project folder changed since the engine's last run (outside `.cad/` and the like), `cadkit serve` reuses that run's bodies (`"model_reused": true`).
+
+**The agent's checks run in the app's engine** (`app/src-tauri/src/bridge.rs`, `cadkit/cli.py` `via_app`). When a project is open, Rust listens on a random port on 127.0.0.1 and writes `{port, token, pid}` to `.cad/engine.json`. A terminal `cadkit build/check/export` sends `{token, timeout, request}` there as one JSON line; Rust checks the token, the op and that the request is for the open project, queues it into the engine like the app's own requests and sends back the result. Anything else (no file, nothing listening, another project, another cadkit version) makes the CLI run its own worker as before. So an agent's `cadkit check` right after an edit waits for the app's rebuild and reuses its model run instead of importing build123d and running the model a second time alongside it; with nothing changed it takes about 0.5 s instead of 15 s. The UI logs each such run ("Agent: cadkit check finished in 0.3 s: 2 warnings"). The file is removed when the project closes or the app exits; one left behind by a crash is harmless, since nothing listens on its port.
+
+On the enclosure template, a rebuild takes about 0.8 s, about 1.1 s from saving the file to the view updating. On a 10-body project whose `build()` takes 11 s, everything after `build()` drops from about 4 s to 0.3–0.4 s when one body changed, and a full check's extra work from about 17 s to under a second when nothing changed.
 
 ## Key decisions
 

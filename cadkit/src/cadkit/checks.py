@@ -7,7 +7,7 @@ fits the printer's build volume, and no two bodies overlap.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from .body import Body
 from .project import Profile
@@ -34,6 +34,34 @@ class Problem:
         if self.location is not None:
             d["location"] = [round(v, 3) for v in self.location]
         return d
+
+    @classmethod
+    def from_json(cls, d: dict[str, Any]) -> "Problem":
+        return cls(d["severity"], d["code"], d["message"], d.get("body"), d.get("location"), d.get("bodies", []))
+
+
+def cached_problems(cache: Any, kind: str, key_parts: tuple, compute: Callable[[], list[Problem]]) -> list[Problem]:
+    """compute(), or its stored result for the same key (see cache.py). `cache` None: just compute."""
+    if cache is None:
+        return compute()
+    from .cache import make_key
+
+    key = make_key(kind, *key_parts)
+    hit = cache.get(key)
+    if hit is not None:
+        return [Problem.from_json(d) for d in hit]
+    problems = compute()
+    cache.put(key, [p.to_json() for p in problems])
+    return problems
+
+
+def checked_solid(name: str, body: Body, cache: Any = None) -> list[Problem]:
+    """solid_problems, cached by the body's geometry."""
+    if cache is None:
+        return solid_problems(name, body)
+    from .cache import fingerprint
+
+    return cached_problems(cache, "solid", (name, fingerprint(body)), lambda: solid_problems(name, body))
 
 
 def _bbox(shape: Any):
@@ -120,7 +148,24 @@ def _as_shape(result: Any):
     return result
 
 
-def overlap_problems(bodies: dict[str, Body], skip: set[str]) -> list[Problem]:
+def _overlap(a: str, b: str, bodies: dict[str, Body]) -> list[Problem]:
+    common = _as_shape(bodies[a].shape.intersect(bodies[b].shape))
+    vol = common.volume if common is not None else 0.0
+    if vol <= OVERLAP_TOLERANCE_MM3:
+        return []
+    return [
+        Problem(
+            "error",
+            "overlap",
+            f"{a} and {b} overlap by {vol:.1f} mm³",
+            body=a,
+            bodies=[a, b],
+            location=_center(_bbox(common)),
+        )
+    ]
+
+
+def overlap_problems(bodies: dict[str, Body], skip: set[str], cache: Any = None) -> list[Problem]:
     names = [n for n in bodies if n not in skip]
     boxes = {n: _bbox(bodies[n].shape) for n in names}
     problems = []
@@ -128,32 +173,27 @@ def overlap_problems(bodies: dict[str, Body], skip: set[str]) -> list[Problem]:
         for b in names[i + 1 :]:
             if not _boxes_touch(boxes[a], boxes[b]):
                 continue
-            common = _as_shape(bodies[a].shape.intersect(bodies[b].shape))
-            vol = common.volume if common is not None else 0.0
-            if vol > OVERLAP_TOLERANCE_MM3:
-                problems.append(
-                    Problem(
-                        "error",
-                        "overlap",
-                        f"{a} and {b} overlap by {vol:.1f} mm³",
-                        body=a,
-                        bodies=[a, b],
-                        location=_center(_bbox(common)),
-                    )
-                )
+            if cache is None:
+                problems += _overlap(a, b, bodies)
+            else:
+                from .cache import fingerprint
+
+                key = (a, fingerprint(bodies[a]), b, fingerprint(bodies[b]))
+                problems += cached_problems(cache, "overlap", key, lambda a=a, b=b: _overlap(a, b, bodies))
     return problems
 
 
-def fast_checks(bodies: dict[str, Body], profile: Profile) -> list[Problem]:
+def fast_checks(bodies: dict[str, Body], profile: Profile, cache: Any = None) -> list[Problem]:
+    """`cache` (cache.ResultCache) reuses results for bodies whose geometry didn't change."""
     problems: list[Problem] = []
     broken: set[str] = set()
     for name, body in bodies.items():
-        sp = solid_problems(name, body)
+        sp = checked_solid(name, body, cache)
         if sp:
             broken.add(name)
         problems += sp
     for name, body in bodies.items():
         if name not in broken:
             problems += fit_problems(name, body, profile)
-    problems += overlap_problems(bodies, skip=broken)
+    problems += overlap_problems(bodies, skip=broken, cache=cache)
     return problems

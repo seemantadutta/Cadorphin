@@ -224,6 +224,68 @@ def _write_png(path: Path, img: np.ndarray) -> None:
     path.write_bytes(png)
 
 
+SMALL_PX = 4  # triangles narrower and shorter than this (in supersampled pixels) are drawn in one batch
+
+
+def _raster_small(pt: np.ndarray, shaded: np.ndarray, img: np.ndarray, zbuf: np.ndarray) -> None:
+    """Draw many small triangles at once: test every pixel of each one's (SMALL_PX+1)² box,
+    then keep the nearest candidate per pixel. `pt` is Nx3x3 (x, y, depth); larger depth is nearer."""
+    if not len(pt):
+        return
+    H, W = zbuf.shape
+    x0, y0, z0 = pt[:, 0, 0], pt[:, 0, 1], pt[:, 0, 2]
+    x1, y1, z1 = pt[:, 1, 0], pt[:, 1, 1], pt[:, 1, 2]
+    x2, y2, z2 = pt[:, 2, 0], pt[:, 2, 1], pt[:, 2, 2]
+    den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+    ok = np.abs(den) >= 1e-12
+    if not ok.all():
+        pt, shaded = pt[ok], shaded[ok]
+        x0, y0, z0, x1, y1, z1, x2, y2, z2, den = (a[ok] for a in (x0, y0, z0, x1, y1, z1, x2, y2, z2, den))
+    c = lambda a: a[:, None, None]  # noqa: E731 - broadcast per triangle over its pixel box
+    off = np.arange(SMALL_PX + 1)
+    px = c(np.floor(np.minimum(np.minimum(x0, x1), x2)).astype(np.int64)) + off[None, None, :]
+    py = c(np.floor(np.minimum(np.minimum(y0, y1), y2)).astype(np.int64)) + off[None, :, None]
+    gx, gy = px + 0.5, py + 0.5
+    w0 = (c(y1 - y2) * (gx - c(x2)) + c(x2 - x1) * (gy - c(y2))) / c(den)
+    w1 = (c(y2 - y0) * (gx - c(x2)) + c(x0 - x2) * (gy - c(y2))) / c(den)
+    w2 = 1 - w0 - w1
+    inside = (w0 >= -1e-6) & (w1 >= -1e-6) & (w2 >= -1e-6) & (px >= 0) & (px < W) & (py >= 0) & (py < H)
+    z = (w0 * c(z0) + w1 * c(z1) + w2 * c(z2))[inside]
+    pix = (py * W + px)[inside]
+    tri = np.broadcast_to(np.arange(len(den))[:, None, None], inside.shape)[inside]
+    order = np.argsort(-z, kind="stable")  # nearest first, so np.unique's first hit is the nearest
+    pix, z, tri = pix[order], z[order], tri[order]
+    pix, first = np.unique(pix, return_index=True)
+    z, tri = z[first], tri[first]
+    zflat, iflat = zbuf.reshape(-1), img.reshape(-1, 3)
+    win = z > zflat[pix]
+    zflat[pix[win]] = z[win]
+    iflat[pix[win]] = shaded[tri[win]]
+
+
+def _mesh_for_render(shape, section_plane: tuple[np.ndarray, float] | None):
+    """(triangles Mx3x3, mask of cut faces, edge polylines) for _Scene."""
+    from .topology import describe, mesh_faces
+
+    mesh = mesh_faces(shape, 0.004, 0.35)
+    v = np.asarray(mesh[0], dtype=np.float64).reshape(-1, 3)
+    t = np.asarray(mesh[2], dtype=np.int64).reshape(-1, 3)
+    if not len(t):
+        return np.zeros((0, 3, 3)), np.zeros(0, dtype=bool), []
+    tris = v[t]
+    cut = np.zeros(len(t), dtype=bool)
+    if section_plane is not None:  # find the cut faces, to colour them
+        n, d = section_plane
+        cross = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+        norm = np.linalg.norm(cross, axis=1)
+        unit = cross / np.maximum(norm, 1e-12)[:, None]
+        on_plane = np.abs(tris.mean(axis=1) @ n - d) < 1e-3
+        facing = unit @ n < -0.999
+        cut = on_plane & facing
+    lines = [np.asarray(e["points"], dtype=np.float64) for e in describe("", shape, mesh[4])["edges"]]
+    return tris, cut, lines
+
+
 class _Scene:
     """Triangles and edge polylines of all bodies, ready to draw from any direction."""
 
@@ -232,28 +294,26 @@ class _Scene:
         self.colors: list[np.ndarray] = []  # each Mx3
         self.lines: list[np.ndarray] = []  # each Kx3 polyline
 
-    def add(self, shape, color: np.ndarray, section_plane: tuple[np.ndarray, float] | None = None):
-        from .topology import describe, mesh_faces
+    def add(self, shape, color: np.ndarray, section_plane: tuple[np.ndarray, float] | None = None, memo_key: Any = None):
+        """Add a shape. With `memo_key`, its mesh is kept in memory for the next render (cache.memo)."""
+        from .cache import memo
 
-        mesh = mesh_faces(shape, 0.004, 0.35)
-        v = np.asarray(mesh[0], dtype=np.float64).reshape(-1, 3)
-        t = np.asarray(mesh[2], dtype=np.int64).reshape(-1, 3)
-        if not len(t):
+        meshed = memo.get(memo_key) if memo_key is not None else None
+        if meshed is None:
+            meshed = _mesh_for_render(shape, section_plane)
+            if memo_key is not None:
+                memo.put(memo_key, meshed)
+        self.add_meshed(meshed, color)
+
+    def add_meshed(self, meshed, color: np.ndarray):
+        tris, cut, lines = meshed
+        if not len(tris):
             return
-        tris = v[t]
-        cols = np.repeat(color[None, :], len(t), axis=0)
-        if section_plane is not None:  # colour the cut faces
-            n, d = section_plane
-            cross = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
-            norm = np.linalg.norm(cross, axis=1)
-            unit = cross / np.maximum(norm, 1e-12)[:, None]
-            on_plane = np.abs(tris.mean(axis=1) @ n - d) < 1e-3
-            facing = unit @ n < -0.999
-            cols[on_plane & facing] = SECTION
+        cols = np.repeat(color[None, :], len(tris), axis=0)
+        cols[cut] = SECTION
         self.tris.append(tris)
         self.colors.append(cols)
-        for e in describe("", shape, mesh[4])["edges"]:
-            self.lines.append(np.asarray(e["points"], dtype=np.float64))
+        self.lines.extend(lines)
 
     def bounds(self):
         allv = np.concatenate([x.reshape(-1, 3) for x in self.tris])
@@ -282,12 +342,23 @@ class _Scene:
         zbuf = np.full((H, W), -np.inf)
         light = d + 0.35 * upv + 0.2 * right
         light /= np.linalg.norm(light)
-        for tris, cols in zip(self.tris, self.colors):
+        if self.tris:
+            tris = np.concatenate(self.tris)
+            cols = np.concatenate(self.colors)
             cross = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+            # Bodies are closed solids with outward winding, so faces turned away are always hidden
+            front = cross @ d > 0
+            tris, cols, cross = tris[front], cols[front], cross[front]
             unit = cross / np.maximum(np.linalg.norm(cross, axis=1), 1e-12)[:, None]
             shade = 0.38 + 0.62 * np.abs(unit @ light)
             shaded = np.clip(cols * shade[:, None], 0, 255)
             pt = project(tris)  # Mx3x3 (x, y, depth)
+            # Triangles a few pixels across (most of them) are drawn together; only big ones one by one
+            small = (pt[:, :, 0].max(axis=1) - pt[:, :, 0].min(axis=1) < SMALL_PX) & (
+                pt[:, :, 1].max(axis=1) - pt[:, :, 1].min(axis=1) < SMALL_PX
+            )
+            _raster_small(pt[small], shaded[small], img, zbuf)
+            pt, shaded = pt[~small], shaded[~small]
             for k in range(len(pt)):
                 (x0, y0, z0), (x1, y1, z1), (x2, y2, z2) = pt[k]
                 minx, maxx = max(int(math.floor(min(x0, x1, x2))), 0), min(int(math.ceil(max(x0, x1, x2))), W - 1)
@@ -332,18 +403,36 @@ class _Scene:
         return np.clip(out + 0.5, 0, 255).astype(np.uint8)
 
 
-def write_renders(bodies: dict[str, Body], out_dir: Path) -> list[Path]:
-    """iso, top, front and right views of all bodies, plus a front section through the middle."""
+def write_renders(bodies: dict[str, Body], out_dir: Path, reuse: bool = False) -> list[Path]:
+    """iso, top, front and right views of all bodies, plus a front section through the middle.
+
+    With `reuse`, the renders on disk are kept when every body's geometry and colour are unchanged,
+    and unchanged bodies' meshes are reused from memory (cache.py).
+    """
     from build123d import Box, Pos
 
+    from .cache import fingerprint, make_key
+
     out_dir.mkdir(parents=True, exist_ok=True)
+    key_file = out_dir / "renders.key"
+    key = make_key("renders", RENDER_W, RENDER_H, SS, *(f"{n}:{fingerprint(b)}:{b.color}" for n, b in bodies.items())) if reuse else None
+    if reuse and bodies:
+        try:
+            listed = key_file.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            listed = []
+        if listed and listed[0] == key:
+            files = [out_dir / name for name in listed[1:]]
+            if files and all(f.is_file() for f in files):
+                return files
+    key_file.unlink(missing_ok=True)
     for old in out_dir.glob("*.png"):
         old.unlink()
     if not bodies:
         return []
     scene = _Scene()
     for b in bodies.values():
-        scene.add(b.shape, _rgb(b.color or DEFAULT_COLOR))
+        scene.add(b.shape, _rgb(b.color or DEFAULT_COLOR), memo_key=("render", fingerprint(b)) if reuse else None)
     files = []
     for view, (direction, up) in VIEWS.items():
         path = out_dir / f"{view}.png"
@@ -354,20 +443,34 @@ def write_renders(bodies: dict[str, Body], out_dir: Path) -> list[Path]:
     lo, hi = scene.bounds()
     cy = float((lo[1] + hi[1]) / 2)
     size = float(np.max(hi - lo)) * 4 + 10
-    keep = Pos(float((lo[0] + hi[0]) / 2), cy + size / 2, float((lo[2] + hi[2]) / 2)) * Box(size, size, size)
+    cx, cz = float((lo[0] + hi[0]) / 2), float((lo[2] + hi[2]) / 2)
+    keep = Pos(cx, cy + size / 2, cz) * Box(size, size, size)
     section = _Scene()
     plane = (np.array([0.0, 1.0, 0.0]), cy)
+    from .cache import memo
+
     for b in bodies.values():
-        try:
-            half = b.shape & keep
-        except Exception:  # noqa: BLE001 - a failed cut just leaves this body out of the section
-            continue
-        if half is not None and half.volume > 1e-6:
-            section.add(half, _rgb(b.color or DEFAULT_COLOR), section_plane=plane)
+        color = _rgb(b.color or DEFAULT_COLOR)
+        mkey = ("section", fingerprint(b), round(cx, 6), round(cy, 6), round(cz, 6), round(size, 6)) if reuse else None
+        meshed = memo.get(mkey) if mkey else None
+        if meshed is None:
+            try:
+                half = b.shape & keep
+            except Exception:  # noqa: BLE001 - a failed cut just leaves this body out of the section
+                half = None
+            if half is not None and half.volume > 1e-6:
+                meshed = _mesh_for_render(half, plane)
+            else:
+                meshed = (np.zeros((0, 3, 3)), np.zeros(0, dtype=bool), [])
+            if mkey:
+                memo.put(mkey, meshed)
+        section.add_meshed(meshed, color)
     if section.tris:
         path = out_dir / "section.png"
         _write_png(path, section.render(*VIEWS["front"]))
         files.append(path)
+    if reuse:
+        key_file.write_text("\n".join([key, *(f.name for f in files)]), encoding="utf-8")
     return files
 
 

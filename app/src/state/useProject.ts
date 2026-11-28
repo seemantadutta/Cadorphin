@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useBackend } from "../backend/context";
-import type { Backend, BuildManifest, CheckReport, EngineInfo, NewProjectOptions, ParamValue, Problem, ProjectInfo } from "../backend/types";
+import type { Backend, BodyInfo, BuildManifest, CheckReport, EngineInfo, NewProjectOptions, ParamValue, Problem, ProjectInfo } from "../backend/types";
 import type { Topo } from "../viewer/topo";
 import type { ViewerBody } from "../viewer/Viewer";
 import { settings } from "../settings";
@@ -43,6 +43,29 @@ async function loadTopo(backend: Backend, path: string): Promise<Topo | undefine
     return undefined;
   }
 }
+
+/**
+ * Viewer bodies for a build. A body whose fingerprint and colour match one already shown reuses
+ * that object, so its files aren't fetched again and the viewer keeps it as it is.
+ */
+async function loadViewerBodies(backend: Backend, bodies: BodyInfo[], previous: ViewerBody[]): Promise<ViewerBody[]> {
+  const byName = new Map(previous.map((b) => [b.name, b]));
+  return Promise.all(
+    bodies.map(async (b) => {
+      const color = b.color ?? DEFAULT_COLOR;
+      const old = byName.get(b.name);
+      if (old && b.fingerprint && old.fingerprint === b.fingerprint && old.color === color) return old;
+      return {
+        name: b.name,
+        color,
+        fingerprint: b.fingerprint,
+        glb: await backend.loadAsset(b.glb!),
+        topo: b.topo ? await loadTopo(backend, b.topo) : undefined,
+      };
+    }),
+  );
+}
+
 const MAX_LOG = 400;
 const MAX_RECENT = 8;
 
@@ -73,6 +96,10 @@ export function useProject() {
   const building = useRef(false);
   const pending = useRef(false);
   const projectRef = useRef<ProjectInfo | null>(null);
+  const viewerBodiesRef = useRef<ViewerBody[]>([]);
+  viewerBodiesRef.current = state.viewerBodies;
+  const manifestRef = useRef<BuildManifest | null>(null);
+  manifestRef.current = state.manifest;
   /** Bumped on every open/close, so results that belong to a previous project are dropped. */
   const generation = useRef(0);
   const [recent, setRecent] = useState<string[]>(settings.get("recentProjects"));
@@ -115,14 +142,7 @@ export function useProject() {
         const shown = manifest.bodies.filter((b) => b.glb);
         let viewerBodies: ViewerBody[] | null = null;
         if (shown.length && manifest.exit_code !== 2 && manifest.exit_code !== 3) {
-          viewerBodies = await Promise.all(
-            shown.map(async (b) => ({
-              name: b.name,
-              color: b.color ?? DEFAULT_COLOR,
-              glb: await backend.loadAsset(b.glb!),
-              topo: b.topo ? await loadTopo(backend, b.topo) : undefined,
-            })),
-          );
+          viewerBodies = await loadViewerBodies(backend, shown, viewerBodiesRef.current);
         }
         if (gen !== generation.current) {
           // The project was switched or closed mid-build: drop this result, build the new one.
@@ -171,6 +191,29 @@ export function useProject() {
     status: "idle",
   });
 
+  /**
+   * Show the model from the last session's build (.cad/manifest.json) while the engine starts and
+   * rebuilds, so a project opens with something on screen. The fresh build replaces it; bodies
+   * that didn't change are kept as they are.
+   */
+  const showLastBuild = useCallback(
+    async (gen: number) => {
+      try {
+        const last = JSON.parse(new TextDecoder().decode(await backend.loadAsset(".cad/manifest.json"))) as BuildManifest;
+        const shown = last.ok ? last.bodies.filter((b) => b.glb) : [];
+        if (!shown.length) return;
+        const bodies = await loadViewerBodies(backend, shown, []);
+        // Too late if the project changed or the fresh build already landed
+        if (gen !== generation.current || manifestRef.current || viewerBodiesRef.current.length) return;
+        patch((s) => (s.manifest || s.viewerBodies.length ? {} : { viewerBodies: bodies }));
+        log("info", "Showing the last build while rebuilding");
+      } catch {
+        // No earlier build, or its files are gone: wait for the fresh one
+      }
+    },
+    [backend, log, patch],
+  );
+
   /** Open a project folder. Resolves to false (with `openError` set) if it isn't a cadkit project. */
   const openProject = useCallback(
     async (path: string): Promise<boolean> => {
@@ -183,6 +226,7 @@ export function useProject() {
         remember(null, project.root);
         patch({ ...resetFor(project), opening: false });
         log("info", `Opened ${project.root}`);
+        void showLastBuild(generation.current);
         void rebuild();
         return true;
       } catch (e) {
@@ -190,7 +234,7 @@ export function useProject() {
         return false;
       }
     },
-    [backend, log, patch, rebuild, remember],
+    [backend, log, patch, rebuild, remember, showLastBuild],
   );
 
   const closeProject = useCallback(async () => {
@@ -295,10 +339,34 @@ export function useProject() {
     });
   }, [backend, log, patch, rebuild]);
 
-  // On startup, once the engine is up: open the project given at launch, else the last one.
+  // A terminal `cadkit check` (usually the agent's) ran in our engine: say so in the log.
+  useEffect(() => {
+    return backend.onAgentRun((run) => {
+      const what = `cadkit ${run.op}${run.level === "full" ? " --full" : ""}`;
+      if (run.running) {
+        log("info", `Agent: running ${what}`);
+        return;
+      }
+      const secs = run.duration_ms != null ? ` in ${(run.duration_ms / 1000).toFixed(1)} s` : "";
+      const errors = run.problems?.filter((p) => p.severity === "error").length ?? 0;
+      const warnings = (run.problems?.length ?? 0) - errors;
+      const outcome =
+        run.exit_code === 2 || run.exit_code === 3
+          ? "failed"
+          : errors || warnings
+            ? [errors && `${errors} problem${errors === 1 ? "" : "s"}`, warnings && `${warnings} warning${warnings === 1 ? "" : "s"}`]
+                .filter(Boolean)
+                .join(" and ")
+            : "no problems";
+      log("info", `Agent: ${what} finished${secs}: ${outcome}${run.model_reused ? " (reused the last build)" : ""}`);
+    });
+  }, [backend, log]);
+
+  // On startup: open the project given at launch, else the last one. Without waiting for the
+  // engine: the last build shows at once, and the first rebuild waits for the engine itself.
   const reopened = useRef(false);
   useEffect(() => {
-    if (reopened.current || !state.engine) return;
+    if (reopened.current) return;
     reopened.current = true;
     backend
       .initialProject()
@@ -312,7 +380,7 @@ export function useProject() {
         }
       })
       .finally(() => patch({ starting: false }));
-  }, [backend, state.engine, openProject, patch]);
+  }, [backend, openProject, patch]);
 
   return { state, recent, openProject, closeProject, createProject, forgetRecent, rebuild, runCheck, setParam, setPrinter, log };
 }
