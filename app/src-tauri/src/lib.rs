@@ -156,7 +156,8 @@ async fn engine_info(app: AppHandle) -> Result<Value, String> {
 async fn open_project(app: AppHandle, path: String) -> Result<Value, String> {
     blocking(move || {
         let root = clean_path(Path::new(&path))?;
-        let info = engine_request(&app, json!({"op": "info", "project": root}), BUILD_TIMEOUT)?;
+        // Not through the engine: opening a project shouldn't wait for build123d to import
+        let info = engine::quick(&app.state::<AppState>().python, &["info", &root.to_string_lossy()])?;
         if info["ok"] != json!(true) {
             let msg = info["errors"][0].as_str().unwrap_or("Not a cadkit project").to_string();
             return Err(msg);
@@ -283,7 +284,7 @@ async fn create_project(
 async fn project_info(app: AppHandle) -> Result<Value, String> {
     blocking(move || {
         let root = project_root(&app)?;
-        engine_request(&app, json!({"op": "info", "project": root}), BUILD_TIMEOUT)
+        engine::quick(&app.state::<AppState>().python, &["info", &root.to_string_lossy()])
     })
     .await
 }

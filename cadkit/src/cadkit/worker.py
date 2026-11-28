@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 import time
 import traceback
@@ -45,9 +46,12 @@ def _format_script_traceback(exc: BaseException, project_root: Path) -> str:
 
 def _forget_project_modules(root: Path) -> None:
     sys.modules.pop("model", None)
+    # Resolving every loaded module's path costs ~0.6 s with build123d loaded, so only resolve the
+    # ones whose path could be in the project: same folder name, or not absolute.
+    hint = os.path.normcase(root.name)
     for name, mod in list(sys.modules.items()):
         f = getattr(mod, "__file__", None)
-        if f:
+        if f and (hint in os.path.normcase(f) or not os.path.isabs(f)):
             try:
                 if Path(f).resolve().is_relative_to(root):
                     del sys.modules[name]
@@ -81,17 +85,24 @@ def run_model(project: Project) -> dict[str, Body]:
     finally:
         sys.path.remove(str(project.root))
 
+    from .cache import fingerprint
+
     for body in bodies.values():
         if body.material is None:
             body.material = project.default_material
+        # Now, before anything meshes or checks the shape: both flip flags that the fingerprint sees
+        fingerprint(body)
     run_model.params = params  # stash for range warnings
     return bodies
 
 
 def body_info(name: str, body: Body, valid: bool) -> dict[str, Any]:
+    from .cache import fingerprint
+
     bb = body.shape.bounding_box()
     return {
         "name": name,
+        "fingerprint": fingerprint(body),
         "material": body.material,
         "color": body.color,
         "bbox": [round(bb.size.X, 3), round(bb.size.Y, 3), round(bb.size.Z, 3)],
@@ -106,25 +117,47 @@ def param_warnings() -> list[Problem]:
     return [Problem("warning", "param_range", m) for m in (params.out_of_range() if params else [])]
 
 
-def op_build(project: Project, bodies: dict[str, Body], req: dict[str, Any], res: dict[str, Any]) -> None:
-    from .checks import solid_problems
-    from .exporters import QUALITY
+def write_viewer_files_cached(name: str, body: Body, out: Path, linear: float, angular: float) -> tuple[Path, Path]:
+    """<name>.glb and <name>.topo.json, rewritten only when the body changed.
+
+    <name>.key records what the files on disk were made from, so they are trusted only if they
+    match this body's geometry, colour and mesh settings.
+    """
+    from .cache import fingerprint, make_key
     from .topology import write_viewer_files
 
+    glb, topo, key_file = out / f"{name}.glb", out / f"{name}.topo.json", out / f"{name}.key"
+    key = make_key("viewer", fingerprint(body), body.color, linear, angular)
+    try:
+        if key_file.read_text(encoding="utf-8") == key and glb.is_file() and topo.is_file():
+            return glb, topo
+    except OSError:
+        pass
+    key_file.unlink(missing_ok=True)  # never leave a key that vouches for half-written files
+    write_viewer_files(name, body, glb, linear, angular)
+    key_file.write_text(key, encoding="utf-8")
+    return glb, topo
+
+
+def op_build(project: Project, bodies: dict[str, Body], req: dict[str, Any], res: dict[str, Any]) -> None:
+    from .cache import for_project
+    from .checks import checked_solid
+    from .exporters import QUALITY
+
+    cache = for_project(project.cad_dir)
     q = QUALITY[req.get("quality", "coarse")]
     out = project.cad_dir / "out"
     out.mkdir(parents=True, exist_ok=True)
-    for stale in [*out.glob("*.glb"), *out.glob("*.topo.json")]:
+    for stale in [*out.glob("*.glb"), *out.glob("*.topo.json"), *out.glob("*.key")]:
         if stale.name.split(".")[0] not in bodies:
             stale.unlink()
     infos = []
     for name, body in bodies.items():
-        problems = solid_problems(name, body)
+        problems = checked_solid(name, body, cache)
         res["problems"] += [p.to_json() for p in problems]
         info = body_info(name, body, valid=not problems)
-        glb = out / f"{name}.glb"
         if not problems:
-            topo = write_viewer_files(name, body, glb, q["glb_linear"], q["glb_angular"])
+            glb, topo = write_viewer_files_cached(name, body, out, q["glb_linear"], q["glb_angular"])
             info["glb"] = _rel(project, glb)
             info["topo"] = _rel(project, topo)
         infos.append(info)
@@ -133,7 +166,11 @@ def op_build(project: Project, bodies: dict[str, Body], req: dict[str, Any], res
 
 
 def op_check(project: Project, bodies: dict[str, Body], req: dict[str, Any], res: dict[str, Any]) -> None:
-    problems = fast_checks(bodies, project.profile) + param_warnings()
+    from .cache import fingerprint, for_project
+    from .checks import cached_problems
+
+    cache = for_project(project.cad_dir)
+    problems = fast_checks(bodies, project.profile, cache) + param_warnings()
     bad = {p.body for p in problems if p.code in ("not_solid", "invalid_solid", "open_shell")}
     res["bodies"] = [body_info(n, b, valid=n not in bad) for n, b in bodies.items()]
     res["problems"] += [p.to_json() for p in problems]
@@ -149,13 +186,14 @@ def op_check(project: Project, bodies: dict[str, Body], req: dict[str, Any], res
             if name in bad:
                 continue  # an invalid solid has no meaningful thickness; it is already reported
             try:
-                full += thin_walls(name, body, settings["min_wall_mm"], settings["nozzle_mm"])
-                full += small_features(name, body, settings["nozzle_mm"])
+                fp, wall, nozzle = fingerprint(body), settings["min_wall_mm"], settings["nozzle_mm"]
+                full += cached_problems(cache, "thin_walls", (name, fp, wall, nozzle), lambda: thin_walls(name, body, wall, nozzle))
+                full += cached_problems(cache, "small_features", (name, fp, nozzle), lambda: small_features(name, body, nozzle))
             except Exception as e:  # noqa: BLE001 - a failed measurement must not hide the other results
                 res["notes"].append(f"Could not measure walls of {name}: {type(e).__name__}: {e}")
         res["problems"] += [p.to_json() for p in full]
         try:
-            res["renders"] = [_rel(project, p) for p in write_renders(bodies, project.cad_dir / "renders")]
+            res["renders"] = [_rel(project, p) for p in write_renders(bodies, project.cad_dir / "renders", reuse=True)]
         except Exception as e:  # noqa: BLE001
             res["renders"] = []
             res["notes"].append(f"Could not draw the renders: {type(e).__name__}: {e}")
@@ -313,6 +351,9 @@ def execute(req: dict[str, Any]) -> dict[str, Any]:
             has_errors = any(p["severity"] == "error" for p in res["problems"])
             res["exit_code"] = EXIT_PROBLEMS if has_errors else EXIT_OK
     res["ok"] = res["exit_code"] == EXIT_OK
+    from .cache import for_project
+
+    for_project(project.cad_dir).save()
     res["duration_ms"] = round((time.perf_counter() - t0) * 1000)
 
     if req["op"] == "build":

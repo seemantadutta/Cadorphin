@@ -18,6 +18,8 @@ export interface ViewerBody {
   glb: ArrayBuffer;
   /** cadkit's face/edge description (<body>.topo.json). Without it the body can't be picked. */
   topo?: Topo;
+  /** cadkit's geometry hash. Same fingerprint, same faces and edges: the body is reused as is. */
+  fingerprint?: string;
 }
 
 export interface ViewerTheme {
@@ -45,6 +47,8 @@ const VIEW_DIRS: Record<ViewName, THREE.Vector3> = {
 type Controls = OrbitControls | TrackballControls;
 
 interface LoadedBody {
+  /** What it was loaded from: setBodies keeps a body whose ViewerBody is the same object. */
+  source: ViewerBody;
   root: THREE.Object3D;
   meshes: THREE.Mesh[];
   topo?: Topo;
@@ -142,16 +146,22 @@ export class Viewer {
 
   // ---------------------------------------------------------------- bodies
 
-  /** Replace all bodies. Parses everything first so the swap is atomic (no flicker). */
+  /**
+   * Replace all bodies. A body passed as the same ViewerBody object as last time is kept as it
+   * is (useProject reuses them for unchanged fingerprints), so only changed bodies are parsed.
+   * Parses first so the swap is atomic (no flicker).
+   */
   async setBodies(bodies: ViewerBody[]) {
     const loader = new GLTFLoader();
+    const fresh = bodies.filter((b) => this.bodies.get(b.name)?.source !== b);
     const parsed = await Promise.all(
-      bodies.map(async (b) => {
+      fresh.map(async (b) => {
         const gltf = await loader.parseAsync(b.glb.slice(0), "");
         return { body: b, root: gltf.scene };
       }),
     );
-    this.clearBodies();
+    const keep = new Set(bodies.filter((b) => !fresh.includes(b)).map((b) => b.name));
+    for (const name of [...this.bodies.keys()]) if (!keep.has(name)) this.removeBody(name);
     for (const { body, root } of parsed) {
       const meshes: THREE.Mesh[] = [];
       const material = new THREE.MeshStandardMaterial({
@@ -176,7 +186,7 @@ export class Viewer {
       });
       root.visible = !this.hidden.has(body.name);
       this.model.add(root);
-      const loaded: LoadedBody = { root, meshes, topo: body.topo };
+      const loaded: LoadedBody = { source: body, root, meshes, topo: body.topo };
       if (body.topo) {
         loaded.edges = buildEdges(body.topo, edgeMaterial);
         loaded.edges.lines.visible = root.visible;
@@ -184,11 +194,12 @@ export class Viewer {
       }
       this.bodies.set(body.name, loaded);
     }
-    // Face and edge ids belong to one build, so a rebuild clears the selection.
+    // Face and edge ids belong to one build of a body: keep picks only on bodies that didn't change.
     this.hover = null;
-    if (this.picks.length) {
-      this.picks = [];
-      this.onSelectionChange?.([]);
+    const picks = this.picks.filter((p) => keep.has(p.body));
+    if (picks.length !== this.picks.length) {
+      this.picks = picks;
+      this.onSelectionChange?.(picks);
     }
     this.refreshHighlights();
     this.updateGrid();
@@ -200,21 +211,27 @@ export class Viewer {
   }
 
   private clearBodies() {
-    for (const { root, edges } of this.bodies.values()) {
-      if (edges) {
-        this.edgeLayer.remove(edges.lines);
-        edges.lines.geometry.dispose();
-      }
-      this.model.remove(root);
-      root.traverse((o) => {
-        const m = o as THREE.Mesh;
-        m.geometry?.dispose();
-        const mat = m.material as THREE.Material | THREE.Material[] | undefined;
-        if (Array.isArray(mat)) mat.forEach((x) => x.dispose());
-        else mat?.dispose();
-      });
+    for (const name of [...this.bodies.keys()]) this.removeBody(name);
+  }
+
+  private removeBody(name: string) {
+    const body = this.bodies.get(name);
+    if (!body) return;
+    const { root, edges } = body;
+    if (edges) {
+      this.edgeLayer.remove(edges.lines);
+      edges.lines.geometry.dispose();
+      (edges.lines.material as THREE.Material).dispose();
     }
-    this.bodies.clear();
+    this.model.remove(root);
+    root.traverse((o) => {
+      const m = o as THREE.Mesh;
+      m.geometry?.dispose();
+      const mat = m.material as THREE.Material | THREE.Material[] | undefined;
+      if (Array.isArray(mat)) mat.forEach((x) => x.dispose());
+      else mat?.dispose();
+    });
+    this.bodies.delete(name);
   }
 
   setVisible(name: string, visible: boolean) {

@@ -26,7 +26,7 @@ Creates a project from a template. The folder must be new or empty. It generates
 
 ## `cadkit build [path] [--quality coarse|fine]`
 
-Runs `model.py` and writes one GLB per valid body to `.cad/out/<body>.glb`, plus `.cad/manifest.json`. Each GLB carries a `_FACE_ID` vertex attribute, and `.cad/out/<body>.topo.json` describes its faces, edges and holes, for the app's point-and-fix (see [architecture.md](architecture.md#point-and-fix)). GLBs from bodies that no longer exist are deleted. The manifest is written even when the script fails, so the app can show the error.
+Runs `model.py` and writes one GLB per valid body to `.cad/out/<body>.glb`, plus `.cad/manifest.json`. Each GLB carries a `_FACE_ID` vertex attribute, and `.cad/out/<body>.topo.json` describes its faces, edges and holes, for the app's point-and-fix (see [architecture.md](architecture.md#point-and-fix)). GLBs from bodies that no longer exist are deleted, and a body whose geometry, colour and mesh settings are unchanged keeps its files (`.cad/out/<body>.key` records what they were made from). Each body in the result has a `fingerprint`, a hash of its exact geometry. The manifest is written even when the script fails, so the app can show the error.
 
 ```json
 {
@@ -60,7 +60,9 @@ Runs `model.py` and writes one GLB per valid body to `.cad/out/<body>.glb`, plus
   - Thinner than the nozzle over 3 mm or more: an error, because that wall will not print.
   - A smaller region thinner than the nozzle (a sliver where two curves meet, say) is a warning: the slicer simply leaves it out.
 - **Small features.** Holes narrower than two nozzle widths may close up, and pins that thin may not print. Both are warnings.
-- **Renders.** `iso`, `top`, `front` and `right` views of all bodies, plus `section`: a front view cut through the middle, with the cut faces in red. They are written to `.cad/renders/*.png` (800 x 600), replacing the previous ones, and listed in `renders`. They are drawn in software, so they work without a display.
+- **Renders.** `iso`, `top`, `front` and `right` views of all bodies, plus `section`: a front view cut through the middle, with the cut faces in red. They are written to `.cad/renders/*.png` (800 x 600), replacing the previous ones, and listed in `renders`. They are drawn in software, so they work without a display. When no body changed since the last full check, the existing renders are kept.
+
+Results for bodies whose geometry didn't change since an earlier run are reused from `.cad/cache/` (see [architecture.md](architecture.md#the-rebuild-loop-m2)). Deleting that folder is always safe.
 
 The minimum wall comes from the printer profile (`defaults.min_wall_mm`, else 1.2 mm), and the nozzle is 0.4 mm if the profile lists it, else its smallest. A project can override both in `project.toml`:
 

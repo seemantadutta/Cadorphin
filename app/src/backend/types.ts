@@ -99,6 +99,8 @@ export interface BodyInfo {
   glb?: string;
   /** Face and edge descriptions for point-and-fix (cadkit/topology.py). */
   topo?: string;
+  /** Hash of the body's exact geometry: unchanged between builds means the same viewer files. */
+  fingerprint?: string;
 }
 
 /** Output of `cadkit build --json` (also written to .cad/manifest.json). */
