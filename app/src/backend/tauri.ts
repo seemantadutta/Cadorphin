@@ -118,8 +118,8 @@ export class TauriBackend implements Backend {
     return subscribe<string[]>("files-changed", cb);
   }
 
-  historyGo(to: HistoryMove) {
-    return invoke<HistoryMoved | null>("history_go", { to });
+  historyGo(to: HistoryMove, id?: number) {
+    return invoke<HistoryMoved | null>("history_go", { to, id });
   }
 
   cachedBuild() {

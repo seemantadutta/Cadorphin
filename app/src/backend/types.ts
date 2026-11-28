@@ -37,17 +37,34 @@ export type MenuId =
   | "undo"
   | "redo"
   | "back_to_working"
+  | "toggle_history"
   | "preferences"
   | "about"
   | "check_updates";
 
-export type HistoryMove = "undo" | "redo" | "back_to_working";
+/** "jump" goes to the step with a given id. */
+export type HistoryMove = "undo" | "redo" | "back_to_working" | "jump";
+
+/** One change in the project's history. */
+export interface HistoryStep {
+  id: number;
+  label: string;
+  /** Made in the app, rather than by an agent or editor. */
+  by_app: boolean;
+  time_ms: number;
+  /** Did the model build in this state? null = not built yet. */
+  built: boolean | null;
+  files: string[];
+}
 
 /** What Undo and Redo would change now (null = nothing to undo or redo). */
 export interface HistoryStatus {
   undo: string | null;
   redo: string | null;
   back_to_working: boolean;
+  /** Oldest first; `pos` is the one the project is at. */
+  steps: HistoryStep[];
+  pos: number;
   error: string | null;
 }
 
@@ -219,7 +236,7 @@ export interface Backend {
   projectInfo(): Promise<ProjectInfo>;
   onFileChanged(cb: (paths: string[]) => void): Unsubscribe;
   /** Puts the project's files back (undo/redo). The watcher then triggers a rebuild. Null: nothing to do. */
-  historyGo(to: HistoryMove): Promise<HistoryMoved | null>;
+  historyGo(to: HistoryMove, id?: number): Promise<HistoryMoved | null>;
   /** An earlier build of the project's files as they are now, or null. Its files load through loadAsset(). */
   cachedBuild(): Promise<BuildManifest | null>;
   setLimits(limits: Limits): Promise<void>;

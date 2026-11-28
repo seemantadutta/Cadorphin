@@ -321,10 +321,20 @@ pre,
 
 /* ------------------------------------------------------------- sidebar */
 
-.sidebar {
+/* The left column: the project tree, with the History pane under it. */
+.left {
   flex: 0 0 260px;
-  overflow-y: auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   border-right: 1px solid var(--border);
+}
+
+.sidebar {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
   background: var(--sidebar);
   padding: 14px 12px;
   display: flex;
@@ -1865,4 +1875,135 @@ button.doc-tab {
 
 .body-export {
   margin: 2px 0 6px 28px;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------- history pane */
+
+.history-pane {
+  position: relative;
+  flex: 0 0 auto;
+  max-height: 75%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+  background: var(--sidebar);
+}
+
+.history-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px 4px 14px;
+}
+
+.history-title {
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.history-head .tree-count {
+  margin: 0 auto 0 4px;
+}
+
+.history-head .icon-btn {
+  width: 24px;
+  height: 22px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.history-head .icon-btn:hover:not(:disabled) {
+  background: var(--active);
+}
+
+.history-head .icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.history-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  list-style: none;
+  margin: 0;
+  padding: 0 8px 8px;
+}
+
+.history-list:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.history-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.history-row:hover {
+  background: color-mix(in srgb, var(--active) 60%, transparent);
+}
+
+.history-row.current {
+  background: var(--active);
+  font-weight: 600;
+  cursor: default;
+}
+
+.history-row.undone .history-label,
+.history-row.undone .history-dot {
+  opacity: 0.5;
+}
+
+.history-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-time {
+  flex: none;
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.history-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.history-dot.app {
+  background: var(--accent);
+}
+
+.history-dot.broken {
+  background: var(--err);
 }

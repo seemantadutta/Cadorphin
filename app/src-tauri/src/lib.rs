@@ -53,6 +53,8 @@ struct AppState {
     /// One build cache operation at a time (see build_cache.rs).
     builds: Mutex<()>,
     limits: Mutex<Limits>,
+    /// What the UI and menu last heard about the history, so they are only told of changes.
+    published: Mutex<Option<(Status, Option<String>)>>,
 }
 
 /// The user's Preferences for undo. The UI sends them when it opens a project and when they change.
@@ -101,6 +103,15 @@ fn with_history<T>(app: &AppHandle, root: &Path, f: impl FnOnce(&mut History) ->
 
 /// Undo and redo say what they would change: `Undo "wall 2.2 → 2.4"`.
 fn publish_history(app: &AppHandle, status: &Status, error: Option<String>) {
+    {
+        let state = app.state::<AppState>();
+        let mut published = state.published.lock().unwrap();
+        let now = Some((status.clone(), error.clone()));
+        if *published == now {
+            return;
+        }
+        *published = now;
+    }
     if let Some(m) = app.try_state::<MenuState>() {
         let set = |item: &MenuItem<Wry>, text: String, enabled: bool| {
             let _ = item.set_text(text);
@@ -112,7 +123,8 @@ fn publish_history(app: &AppHandle, status: &Status, error: Option<String>) {
     }
     let _ = app.emit(
         "history-changed",
-        json!({"undo": status.undo, "redo": status.redo, "back_to_working": status.back_to_working, "error": error}),
+        json!({"undo": status.undo, "redo": status.redo, "back_to_working": status.back_to_working,
+               "steps": status.steps, "pos": status.pos, "error": error}),
     );
 }
 
@@ -271,6 +283,7 @@ async fn open_project(app: AppHandle, path: String, limits: Option<Limits>) -> R
         *state.watcher.lock().unwrap() = None; // stop watching the previous project
         set_project(&app, Some(root.clone()));
         // Undo is an extra: a project whose history can't be read still opens (the UI logs why)
+        *state.published.lock().unwrap() = None; // the UI may be new (a reloaded window): tell it everything
         let _ = with_history(&app, &root, |h| h.begin_session(history::now_ms()));
         *state.watcher.lock().unwrap() = Some(start_watcher(&app, &root)?);
         set_project_menu(&app, true);
@@ -536,17 +549,18 @@ fn param_cause(changed: &Value, previous: Option<&Value>) -> Cause {
     }
 }
 
-/// Undo, redo, or go back to the last state that built (Edit menu). Puts the project's files back;
+/// Undo, redo, go back to the last state that built (Edit menu) or to any step (History pane). Puts the project's files back;
 /// the watcher then sees the change and the UI rebuilds. Null if there is nothing to do.
 #[tauri::command]
-async fn history_go(app: AppHandle, to: String) -> Result<Option<Moved>, String> {
+async fn history_go(app: AppHandle, to: String, id: Option<u64>) -> Result<Option<Moved>, String> {
     blocking(move || {
         let root = project_root(&app)?;
-        let to = match to.as_str() {
-            "undo" => Move::Undo,
-            "redo" => Move::Redo,
-            "back_to_working" => Move::BackToWorking,
-            _ => return Err(format!("Unknown history move {to}")),
+        let to = match (to.as_str(), id) {
+            ("undo", _) => Move::Undo,
+            ("redo", _) => Move::Redo,
+            ("back_to_working", _) => Move::BackToWorking,
+            ("jump", Some(id)) => Move::Jump(id),
+            (to, _) => return Err(format!("Unknown history move {to}")),
         };
         with_history(&app, &root, |h| h.go(to, history::now_ms()))
     })
@@ -618,8 +632,11 @@ fn build_menu(app: &tauri::App) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
     let edit = edit.undo().redo().separator().cut().copy().paste().select_all().separator();
     let edit = edit.item(&prefs).build()?;
+    // The UI shows its own shortcut for this (Ctrl+Shift+H): see above
+    let history = MenuItemBuilder::with_id("toggle_history", "Show or Hide &History").build(app)?;
+    let view = SubmenuBuilder::new(app, "&View").item(&history).build()?;
     let help = SubmenuBuilder::new(app, "&Help").item(&updates).separator().item(&about).build()?;
-    let menu = MenuBuilder::new(app).items(&[&file, &edit, &help]).build()?;
+    let menu = MenuBuilder::new(app).items(&[&file, &edit, &view, &help]).build()?;
     app.set_menu(menu)?;
     app.manage(MenuState { close_project: close, undo, redo, back_to_working });
     app.on_menu_event(|app, event| match event.id().as_ref() {
@@ -775,6 +792,7 @@ pub fn run() {
                 history: Mutex::new(()),
                 builds: Mutex::new(()),
                 limits: Mutex::new(Limits::default()),
+                published: Mutex::new(None),
             });
             build_menu(app)?;
             Ok(())

@@ -1,4 +1,6 @@
 import {
+  type HistoryMove,
+  type HistoryStatus,
   type Backend,
   type BuildManifest,
   type CheckReport,
@@ -217,8 +219,44 @@ export class MockBackend implements Backend {
     return profile;
   }
 
-  async historyGo() {
-    return null; // the preview's project isn't on disk
+  /** A made-up history to look at: the preview's project isn't on disk, so moving along it changes nothing else. */
+  private history = (() => {
+    const step = (id: number, label: string, by_app: boolean, files: string[], built: boolean | null = true) => ({
+      id,
+      label,
+      by_app,
+      files,
+      built,
+      time_ms: Date.now() - (9 - id) * 7 * 60_000,
+    });
+    return {
+      pos: 5,
+      steps: [
+        step(1, "Start", false, []),
+        step(2, "wall 2 → 2.4", true, ["params.toml"]),
+        step(3, "edits to model.py and params.toml", false, ["model.py", "params.toml"]),
+        step(4, "edit to boards/feather_rp2040_with_a_long_name.py", false, ["boards/feather_rp2040_with_a_long_name.py"]),
+        step(5, "edit to model.py", false, ["model.py"], false),
+        step(6, "edit to model.py", false, ["model.py"]),
+        step(7, "printer Bambu Lab P1S", true, ["project.toml"]),
+        step(8, "corner_radius 4 → 6", true, ["params.toml"], null),
+      ],
+    };
+  })();
+  private historyListeners = new Set<(s: HistoryStatus) => void>();
+
+  private historyStatus(): HistoryStatus {
+    const { steps, pos } = this.history;
+    return { undo: pos > 0 ? steps[pos].label : null, redo: steps[pos + 1]?.label ?? null, back_to_working: false, steps, pos, error: null };
+  }
+
+  async historyGo(to: HistoryMove, id?: number) {
+    const { steps, pos } = this.history;
+    const target = to === "undo" ? pos - 1 : to === "redo" ? pos + 1 : steps.findIndex((s) => s.id === id);
+    if (!steps[target]) return null;
+    this.history = { steps, pos: target };
+    this.historyListeners.forEach((cb) => cb(this.historyStatus()));
+    return { label: steps[to === "undo" ? pos : target].label, files: [], skipped: [] };
   }
 
   async cachedBuild() {
@@ -227,8 +265,10 @@ export class MockBackend implements Backend {
 
   async setLimits() {}
 
-  onHistory(): Unsubscribe {
-    return () => {};
+  onHistory(cb: (s: HistoryStatus) => void): Unsubscribe {
+    this.historyListeners.add(cb);
+    cb(this.historyStatus());
+    return () => this.historyListeners.delete(cb);
   }
 
   onAgentRun(): Unsubscribe {

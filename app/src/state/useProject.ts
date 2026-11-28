@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useBackend } from "../backend/context";
-import type { Backend, BodyInfo, BuildManifest, CheckReport, EngineInfo, HistoryMove, NewProjectOptions, ParamValue, Problem, ProjectInfo } from "../backend/types";
+import type { Backend, BodyInfo, BuildManifest, CheckReport, EngineInfo, HistoryMove, HistoryStatus, NewProjectOptions, ParamValue, Problem, ProjectInfo } from "../backend/types";
 import type { Topo } from "../viewer/topo";
 import type { ViewerBody } from "../viewer/Viewer";
 import { settings } from "../settings";
@@ -66,6 +66,7 @@ async function loadViewerBodies(backend: Backend, bodies: BodyInfo[], previous: 
   );
 }
 
+const NO_HISTORY: HistoryStatus = { undo: null, redo: null, back_to_working: false, steps: [], pos: 0, error: null };
 const MAX_LOG = 400;
 const MAX_RECENT = 8;
 
@@ -379,16 +380,17 @@ export function useProject() {
   /** Undo, redo, or back to the last working build. The watcher then refreshes and rebuilds. */
   const historyBusy = useRef(false);
   const historyGo = useCallback(
-    async (to: HistoryMove) => {
+    async (to: HistoryMove, id?: number) => {
       if (!projectRef.current || historyBusy.current) return; // a held key must not queue up undos
       historyBusy.current = true;
       try {
-        const moved = await backend.historyGo(to);
+        const moved = await backend.historyGo(to, id);
         if (!moved) {
+          if (to === "jump") return; // already there
           log("info", to === "undo" ? "Nothing to undo" : to === "redo" ? "Nothing to redo" : "No earlier working build");
           return;
         }
-        const done = to === "undo" ? "Undid" : to === "redo" ? "Redid" : "Went back to the working build after";
+        const done = to === "undo" ? "Undid" : to === "redo" ? "Redid" : to === "jump" ? "Went to the state after" : "Went back to the working build after";
         log("info", `${done}: ${moved.label}${moved.files.length ? ` (${moved.files.join(", ")})` : ""}`);
         // Now, rather than when the watcher reports it. The rebuild follows from the watcher.
         if (building.current) pending.current = true;
@@ -405,8 +407,12 @@ export function useProject() {
 
   // Say once why undo doesn't work (say, too many files), not on every save.
   const historyError = useRef<string | null>(null);
+  // Not part of ProjectState: Rust sends a project's history while opening it, before the state is reset for it.
+  const [history, setHistory] = useState<HistoryStatus>(NO_HISTORY);
   useEffect(() => {
-    return backend.onHistory(({ error }) => {
+    return backend.onHistory((status) => {
+      const { error } = status;
+      setHistory(status);
       if (error && error !== historyError.current) log("error", `Undo history: ${error}`);
       historyError.current = error;
     });
@@ -455,5 +461,5 @@ export function useProject() {
       .finally(() => patch({ starting: false }));
   }, [backend, openProject, patch]);
 
-  return { state, recent, openProject, closeProject, createProject, forgetRecent, rebuild, runCheck, setParam, setPrinter, historyGo, log };
+  return { state, recent, openProject, closeProject, createProject, forgetRecent, rebuild, runCheck, setParam, setPrinter, history, historyGo, log };
 }
