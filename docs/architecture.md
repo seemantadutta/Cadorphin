@@ -49,11 +49,23 @@ Editing a value calls `writeParams()`, which runs `cadkit set` in the engine. Th
 
 ## Menus and Preferences
 
-The native menu bar has **File** (New Project…, Open Project…, Close Project, Exit), **Edit** (Preferences…, Ctrl+,) and **Help** (Check for Updates…, About). Rust only emits a `menu` event with the item's id; the UI decides what to do. Menu shortcuts are taken before the focused terminal sees the key, so none may collide with keys terminal programs use (Ctrl+C, Ctrl+O, Ctrl+Q and so on). For the same reason the standard Cut/Copy/Paste items exist only on macOS.
+The native menu bar has **File** (New Project…, Open Project…, Close Project, Exit), **Edit** (Undo, Redo, Back to Last Working Build, and Preferences…, Ctrl+,) and **Help** (Check for Updates…, About). Rust only emits a `menu` event with the item's id; the UI decides what to do. Menu shortcuts are taken before the focused terminal sees the key, so none may collide with keys terminal programs use (Ctrl+C, Ctrl+O, Ctrl+Q and so on). For the same reason the standard Cut/Copy/Paste items exist only on macOS.
 
 **Updates.** Release builds check `latest.json` on the latest GitHub release a few seconds after launch, and again from Help → Check for Updates…. A startup check stays quiet unless it finds an update; a manual one also says "latest version" or why it failed. **Install and restart** downloads the signed update, installs it and relaunches (on Windows the installer closes the app itself). Dev builds never update.
 
 Preferences has three sections: **Printer**, **Appearance** (theme) and **Viewer** (mouse controls). Theme and controls are per-user UI settings in local storage. The printer is a project setting: it is `profile` in `project.toml`, written by `cadkit set-profile`, because `cadkit check` and agents in the terminal must test against the same build volume. The status bar shows it and opens Preferences when clicked.
+
+## Undo and redo
+
+Undo restores the project's source files, whoever changed them: the Parameters panel, the printer setting, an agent or an editor (`app/src-tauri/src/history.rs`). It covers the files the watcher watches: `*.py`, `*.toml`, `boards/**` and `profiles/**`, but not hidden folders, virtual environments, notes or exports.
+
+- **Steps.** Every change the watcher or the app sees is a step: the hash of each tracked file, with each distinct content stored once, compressed, in `.cad/history/objects/`. `history.json` lists up to 200 steps and survives restarts. Deleting `.cad/` deletes the history.
+- **Grouping.** File edits less than 5 s apart are one step, as are changes to one parameter less than 2 s apart. Changes made in the app are never grouped with file edits. Nothing is grouped across an undo or a restart.
+- **Undo/redo** first records anything not recorded yet, then reads and verifies every file it needs, and only then writes. A failure part-way puts everything back. The watcher sees the restored files and rebuilds. A new change after an undo drops what could be redone.
+- **Back to Last Working Build** is offered when the current state doesn't build. Plain undo stops at broken states too, so it stays predictable.
+- **Agents** aren't told directly. `.cad/history/last-undo.json` describes the last undo, and the agent rules say to re-read files before editing.
+- **Keys.** Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y (Cmd on macOS) are handled by the UI, not by menu accelerators, so terminals and text fields keep them.
+- Files over 10 MB are left as they are, and links are never followed. A project with more than 2,000 tracked files has no undo; the Build log says so.
 
 ## Projects
 
@@ -85,7 +97,7 @@ Click a face or edge in the viewer, then tell the agent what to change ("make th
 
 ## The rebuild loop (M2)
 
-1. The Rust watcher sees a change to `*.py`, `*.toml` or `boards/**`, waits for 300 ms of quiet, then emits `files-changed`. It ignores `.cad/`, `__pycache__/` and `.git/`, so builds can't trigger themselves.
+1. The Rust watcher sees a change to `*.py`, `*.toml`, `boards/**` or `profiles/**`, waits for 300 ms of quiet, records it for undo, then emits `files-changed`. It ignores hidden folders (`.cad/`, `.git/`), `__pycache__/` and virtual environments, so builds can't trigger themselves.
 2. The UI asks for `projectInfo()`, to refresh the parameters and file list, then `build()`. An edit that arrives during a build queues exactly one more build. `projectInfo()` (like opening a project) runs `cadkit info` in its own short-lived Python rather than the engine: it only reads files, takes about 0.2 s, and so never waits behind a build or for build123d to import.
 3. Rust forwards the build to the running `cadkit serve` process. It returns the manifest JSON, and the UI loads each changed body's GLB through `loadAsset()`. A body whose `fingerprint` and colour match the one on screen is reused as is.
 4. The viewer swaps the changed bodies at once and keeps the camera where it was. A failed build keeps the last good model on screen and shows the traceback in the Build log.

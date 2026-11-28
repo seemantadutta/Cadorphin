@@ -217,6 +217,14 @@ export class MockBackend implements Backend {
     return profile;
   }
 
+  async historyGo() {
+    return null; // the preview's project isn't on disk
+  }
+
+  onHistory(): Unsubscribe {
+    return () => {};
+  }
+
   onAgentRun(): Unsubscribe {
     return () => {}; // no terminals run cadkit in the browser preview
   }

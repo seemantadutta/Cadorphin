@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useBackend } from "../backend/context";
-import type { Backend, BodyInfo, BuildManifest, CheckReport, EngineInfo, NewProjectOptions, ParamValue, Problem, ProjectInfo } from "../backend/types";
+import type { Backend, BodyInfo, BuildManifest, CheckReport, EngineInfo, HistoryMove, NewProjectOptions, ParamValue, Problem, ProjectInfo } from "../backend/types";
 import type { Topo } from "../viewer/topo";
 import type { ViewerBody } from "../viewer/Viewer";
 import { settings } from "../settings";
@@ -298,7 +298,8 @@ export function useProject() {
       projectRef.current = optimistic;
       patch({ project: optimistic });
       try {
-        const res = await backend.writeParams({ [name]: value });
+        const old = before.params.find((p) => p.name === name)?.value;
+        const res = await backend.writeParams({ [name]: value }, old === undefined ? undefined : { [name]: old });
         log("info", `Set ${Object.entries(res.changed).map(([k, v]) => `${k} = ${v}`).join(", ")}`);
         res.warnings.forEach((w) => log("error", w));
       } catch (e) {
@@ -338,6 +339,39 @@ export function useProject() {
       await rebuild();
     });
   }, [backend, log, patch, rebuild]);
+
+  /** Undo, redo, or back to the last working build. The watcher then refreshes and rebuilds. */
+  const historyBusy = useRef(false);
+  const historyGo = useCallback(
+    async (to: HistoryMove) => {
+      if (!projectRef.current || historyBusy.current) return; // a held key must not queue up undos
+      historyBusy.current = true;
+      try {
+        const moved = await backend.historyGo(to);
+        if (!moved) {
+          log("info", to === "undo" ? "Nothing to undo" : to === "redo" ? "Nothing to redo" : "No earlier working build");
+          return;
+        }
+        const done = to === "undo" ? "Undid" : to === "redo" ? "Redid" : "Went back to the working build after";
+        log("info", `${done}: ${moved.label}${moved.files.length ? ` (${moved.files.join(", ")})` : ""}`);
+        if (moved.skipped.length) log("error", `Too large for undo, left as they are: ${moved.skipped.join(", ")}`);
+      } catch {
+        /* onHistory reports it */
+      } finally {
+        historyBusy.current = false;
+      }
+    },
+    [backend, log],
+  );
+
+  // Say once why undo doesn't work (say, too many files), not on every save.
+  const historyError = useRef<string | null>(null);
+  useEffect(() => {
+    return backend.onHistory(({ error }) => {
+      if (error && error !== historyError.current) log("error", `Undo history: ${error}`);
+      historyError.current = error;
+    });
+  }, [backend, log]);
 
   // A terminal `cadkit check` (usually the agent's) ran in our engine: say so in the log.
   useEffect(() => {
@@ -382,5 +416,5 @@ export function useProject() {
       .finally(() => patch({ starting: false }));
   }, [backend, openProject, patch]);
 
-  return { state, recent, openProject, closeProject, createProject, forgetRecent, rebuild, runCheck, setParam, setPrinter, log };
+  return { state, recent, openProject, closeProject, createProject, forgetRecent, rebuild, runCheck, setParam, setPrinter, historyGo, log };
 }

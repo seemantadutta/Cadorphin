@@ -29,7 +29,35 @@ export interface PrinterProfile {
 }
 
 /** Ids the native menu sends (app/src-tauri/src/lib.rs, build_menu). */
-export type MenuId = "new" | "open" | "close" | "export" | "preferences" | "about" | "check_updates";
+export type MenuId =
+  | "new"
+  | "open"
+  | "close"
+  | "export"
+  | "undo"
+  | "redo"
+  | "back_to_working"
+  | "preferences"
+  | "about"
+  | "check_updates";
+
+export type HistoryMove = "undo" | "redo" | "back_to_working";
+
+/** What Undo and Redo would change now (null = nothing to undo or redo). */
+export interface HistoryStatus {
+  undo: string | null;
+  redo: string | null;
+  back_to_working: boolean;
+  error: string | null;
+}
+
+/** An undo or redo that was done. */
+export interface HistoryMoved {
+  label: string;
+  files: string[];
+  /** Files too large for the history, left as they are. */
+  skipped: string[];
+}
 
 /**
  * A `cadkit build/check/export` from a terminal (usually the agent) that ran in the app's engine.
@@ -184,6 +212,9 @@ export interface Backend {
   /** Re-reads the open project's info (parameters, files) after a change. */
   projectInfo(): Promise<ProjectInfo>;
   onFileChanged(cb: (paths: string[]) => void): Unsubscribe;
+  /** Puts the project's files back (undo/redo). The watcher then triggers a rebuild. Null: nothing to do. */
+  historyGo(to: HistoryMove): Promise<HistoryMoved | null>;
+  onHistory(cb: (status: HistoryStatus) => void): Unsubscribe;
   /** Terminal cadkit runs handled by the app's engine. */
   onAgentRun(cb: (run: AgentRun) => void): Unsubscribe;
   build(): Promise<BuildManifest>;
@@ -199,7 +230,7 @@ export interface Backend {
    */
   writeSelection(json: string | null, png?: Uint8Array): Promise<void>;
   /** Changes values in params.toml (via `cadkit set`). The watcher then triggers a rebuild. */
-  writeParams(values: Record<string, ParamValue>): Promise<SetParamsResult>;
+  writeParams(values: Record<string, ParamValue>, previous?: Record<string, ParamValue>): Promise<SetParamsResult>;
   /** Bundled printer profiles plus the open project's own `profiles/` folder. */
   listProfiles(): Promise<PrinterProfile[]>;
   /** Sets the open project's printer (`profile` in project.toml). The watcher then refreshes and rebuilds. */

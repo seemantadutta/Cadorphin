@@ -3,6 +3,7 @@
 
 mod bridge;
 mod engine;
+mod history;
 mod reaper;
 mod terminal;
 
@@ -17,16 +18,19 @@ use tauri::menu::{MenuBuilder, MenuItem, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, Wry};
 
 use engine::{Engine, EngineError, PythonCmd};
+use history::{Cause, History, Move, Moved, Status};
 use terminal::Terminals;
 
 const BUILD_TIMEOUT: Duration = Duration::from_secs(30);
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(120);
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
-const IGNORED_DIRS: &[&str] = &[".cad", "__pycache__", ".git", ".venv", "node_modules"];
 
 /// Menu items whose enabled state follows the app (e.g. Close Project needs an open project).
 struct MenuState {
     close_project: MenuItem<Wry>,
+    undo: MenuItem<Wry>,
+    redo: MenuItem<Wry>,
+    back_to_working: MenuItem<Wry>,
 }
 
 fn set_project_menu(app: &AppHandle, open: bool) {
@@ -42,6 +46,67 @@ struct AppState {
     watcher: Mutex<Option<Debouncer<RecommendedWatcher>>>,
     /// Where terminal `cadkit` runs reach the engine (see bridge.rs).
     bridge: Option<bridge::Bridge>,
+    /// One history operation at a time (see history.rs). Never held while updating the menu, which
+    /// waits for the main thread.
+    history: Mutex<()>,
+}
+
+/// Runs `f` on the project's undo history, then refreshes the menu and the UI.
+fn with_history<T>(app: &AppHandle, root: &Path, f: impl FnOnce(&mut History) -> Result<T, String>) -> Result<T, String> {
+    let (result, status) = {
+        let state = app.state::<AppState>();
+        let _one_at_a_time = state.history.lock().unwrap_or_else(|e| e.into_inner());
+        match History::load(root) {
+            Ok(mut h) => {
+                let result = f(&mut h);
+                (result, h.status())
+            }
+            Err(e) => (Err(e), Status::default()),
+        }
+    };
+    let error = result.as_ref().err().cloned();
+    if project_root(app).is_ok_and(|open| open == root) {
+        publish_history(app, &status, error);
+    }
+    result
+}
+
+/// Undo and redo say what they would change: `Undo "wall 2.2 → 2.4"`.
+fn publish_history(app: &AppHandle, status: &Status, error: Option<String>) {
+    if let Some(m) = app.try_state::<MenuState>() {
+        let set = |item: &MenuItem<Wry>, text: String, enabled: bool| {
+            let _ = item.set_text(text);
+            let _ = item.set_enabled(enabled);
+        };
+        set(&m.undo, menu_text(UNDO, status.undo.as_deref(), "Ctrl+Z"), status.undo.is_some());
+        set(&m.redo, menu_text(REDO, status.redo.as_deref(), "Ctrl+Y"), status.redo.is_some());
+        let _ = m.back_to_working.set_enabled(status.back_to_working);
+    }
+    let _ = app.emit(
+        "history-changed",
+        json!({"undo": status.undo, "redo": status.redo, "back_to_working": status.back_to_working, "error": error}),
+    );
+}
+
+// macOS's Edit menu already has Undo and Redo, for text
+const UNDO: &str = if cfg!(target_os = "macos") { "Undo Model Change" } else { "&Undo" };
+const REDO: &str = if cfg!(target_os = "macos") { "Redo Model Change" } else { "&Redo" };
+
+/// The shortcut is only shown (Windows draws text after a tab as one): the UI handles the key, since
+/// a real menu accelerator would take Ctrl+Z from a focused terminal.
+fn menu_text(name: &str, change: Option<&str>, shortcut: &str) -> String {
+    let mut text = match change {
+        Some(c) => {
+            let short: String = if c.chars().count() > 48 { c.chars().take(47).chain(['…']).collect() } else { c.into() };
+            format!("{name} “{}”", short.replace('&', "&&"))
+        }
+        None => name.to_string(),
+    };
+    if cfg!(windows) {
+        text.push('\t');
+        text.push_str(shortcut);
+    }
+    text
 }
 
 /// Makes `root` the open project (None: no project) and moves `.cad/engine.json` along with it.
@@ -120,16 +185,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
 fn is_relevant(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
     let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-    if parts.iter().any(|p| IGNORED_DIRS.contains(&p.as_str())) {
-        return None;
-    }
-    let ext = rel.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let in_boards = parts.first().map(|p| p == "boards").unwrap_or(false);
-    if ext == "py" || ext == "toml" || in_boards {
-        Some(parts.join("/"))
-    } else {
-        None
-    }
+    history::is_tracked(&parts).then(|| parts.join("/"))
 }
 
 fn start_watcher(app: &AppHandle, root: &Path) -> Result<Debouncer<RecommendedWatcher>, String> {
@@ -141,6 +197,8 @@ fn start_watcher(app: &AppHandle, root: &Path) -> Result<Debouncer<RecommendedWa
             paths.sort();
             paths.dedup();
             if !paths.is_empty() {
+                // An error reaches the UI through history-changed; the rebuild goes ahead regardless
+                let _ = with_history(&app2, &root2, |h| h.record(Cause::Files, history::now_ms()));
                 let _ = app2.emit("files-changed", paths);
             }
         }
@@ -181,6 +239,8 @@ async fn open_project(app: AppHandle, path: String) -> Result<Value, String> {
         let state = app.state::<AppState>();
         *state.watcher.lock().unwrap() = None; // stop watching the previous project
         set_project(&app, Some(root.clone()));
+        // Undo is an extra: a project whose history can't be read still opens (the UI logs why)
+        let _ = with_history(&app, &root, |h| h.begin_session(history::now_ms()));
         *state.watcher.lock().unwrap() = Some(start_watcher(&app, &root)?);
         set_project_menu(&app, true);
         Ok(info)
@@ -195,6 +255,7 @@ fn close_project(app: AppHandle) {
     *state.watcher.lock().unwrap() = None;
     set_project(&app, None);
     set_project_menu(&app, false);
+    publish_history(&app, &Status::default(), None);
 }
 
 /// Project templates for the New Project dialog (`[{id, description}]`).
@@ -309,7 +370,17 @@ async fn project_info(app: AppHandle) -> Result<Value, String> {
 async fn build(app: AppHandle) -> Result<Value, String> {
     blocking(move || {
         let root = project_root(&app)?;
-        engine_request(&app, json!({"op": "build", "project": root, "quality": "coarse"}), BUILD_TIMEOUT)
+        let state_id = |app: &AppHandle| with_history(app, &root, |h| h.state_id()).ok();
+        let before = state_id(&app);
+        let res = engine_request(&app, json!({"op": "build", "project": root, "quality": "coarse"}), BUILD_TIMEOUT)?;
+        // Remember whether this state builds, unless the files changed under the build
+        if let (Some(before), Some(after)) = (before, state_id(&app)) {
+            if before == after {
+                let ran = matches!(res["exit_code"].as_i64(), Some(0 | 1)); // 1: it ran, and has problems
+                let _ = with_history(&app, &root, |h| h.mark_built(&after, ran));
+            }
+        }
+        Ok(res)
     })
     .await
 }
@@ -371,14 +442,46 @@ fn reveal_folder(app: AppHandle, path: String) -> Result<(), String> {
 /// Change parameter values in params.toml through cadkit (format-preserving). The file
 /// watcher then sees the change and the UI rebuilds, exactly as if an agent had edited it.
 #[tauri::command]
-async fn write_params(app: AppHandle, values: Value) -> Result<Value, String> {
+async fn write_params(app: AppHandle, values: Value, previous: Option<Value>) -> Result<Value, String> {
     blocking(move || {
         let root = project_root(&app)?;
+        let _ = with_history(&app, &root, |h| h.record(Cause::Files, history::now_ms())); // keep other edits apart
         let res = engine_request(&app, json!({"op": "set_params", "project": root, "values": values}), BUILD_TIMEOUT)?;
         if res["ok"] != json!(true) {
             return Err(res["errors"][0].as_str().unwrap_or("Could not write params.toml").to_string());
         }
+        let cause = param_cause(&res["changed"], previous.as_ref());
+        let _ = with_history(&app, &root, |h| h.record(cause, history::now_ms()));
         Ok(res)
+    })
+    .await
+}
+
+/// How the undo history describes a parameter change.
+fn param_cause(changed: &Value, previous: Option<&Value>) -> Cause {
+    let show = |v: &Value| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+    let changed: Vec<_> = changed.as_object().map(|o| o.iter().collect()).unwrap_or_default();
+    match (changed.as_slice(), previous) {
+        ([(name, to)], Some(prev)) if !prev[name.as_str()].is_null() => {
+            Cause::Param { name: name.to_string(), from: show(&prev[name.as_str()]), to: show(to) }
+        }
+        _ => Cause::App { label: changed.iter().map(|(n, v)| format!("{n} = {}", show(v))).collect::<Vec<_>>().join(", ") },
+    }
+}
+
+/// Undo, redo, or go back to the last state that built (Edit menu). Puts the project's files back;
+/// the watcher then sees the change and the UI rebuilds. Null if there is nothing to do.
+#[tauri::command]
+async fn history_go(app: AppHandle, to: String) -> Result<Option<Moved>, String> {
+    blocking(move || {
+        let root = project_root(&app)?;
+        let to = match to.as_str() {
+            "undo" => Move::Undo,
+            "redo" => Move::Redo,
+            "back_to_working" => Move::BackToWorking,
+            _ => return Err(format!("Unknown history move {to}")),
+        };
+        with_history(&app, &root, |h| h.go(to, history::now_ms()))
     })
     .await
 }
@@ -403,10 +506,13 @@ async fn list_profiles(app: AppHandle) -> Result<Value, String> {
 async fn set_profile(app: AppHandle, profile: String) -> Result<Value, String> {
     blocking(move || {
         let root = project_root(&app)?;
+        let _ = with_history(&app, &root, |h| h.record(Cause::Files, history::now_ms()));
         let res = engine_request(&app, json!({"op": "set_profile", "project": root, "profile": profile}), BUILD_TIMEOUT)?;
         if res["ok"] != json!(true) {
             return Err(res["errors"][0].as_str().unwrap_or("Could not change the printer").to_string());
         }
+        let label = format!("printer {}", res["profile"]["name"].as_str().unwrap_or("change"));
+        let _ = with_history(&app, &root, |h| h.record(Cause::App { label }, history::now_ms()));
         Ok(res["profile"].clone())
     })
     .await
@@ -435,7 +541,11 @@ fn build_menu(app: &tauri::App) -> tauri::Result<()> {
         .separator()
         .item(&quit)
         .build()?;
-    let edit = SubmenuBuilder::new(app, "&Edit");
+    let undo = MenuItemBuilder::with_id("undo", menu_text(UNDO, None, "Ctrl+Z")).enabled(false).build(app)?;
+    let redo = MenuItemBuilder::with_id("redo", menu_text(REDO, None, "Ctrl+Y")).enabled(false).build(app)?;
+    let back_to_working =
+        MenuItemBuilder::with_id("back_to_working", "Back to Last &Working Build").enabled(false).build(app)?;
+    let edit = SubmenuBuilder::new(app, "&Edit").item(&undo).item(&redo).item(&back_to_working).separator();
     // macOS needs the standard edit items for copy/paste to work in text fields. Elsewhere they would
     // grab Ctrl+C/Ctrl+V from the terminal, so they are left out.
     #[cfg(target_os = "macos")]
@@ -444,7 +554,7 @@ fn build_menu(app: &tauri::App) -> tauri::Result<()> {
     let help = SubmenuBuilder::new(app, "&Help").item(&updates).separator().item(&about).build()?;
     let menu = MenuBuilder::new(app).items(&[&file, &edit, &help]).build()?;
     app.set_menu(menu)?;
-    app.manage(MenuState { close_project: close });
+    app.manage(MenuState { close_project: close, undo, redo, back_to_working });
     app.on_menu_event(|app, event| match event.id().as_ref() {
         "quit" => app.exit(0), // RunEvent::Exit then closes the terminals
         id => {
@@ -570,6 +680,7 @@ pub fn run() {
             read_file,
             load_asset,
             write_params,
+            history_go,
             write_selection,
             reveal_folder,
             list_profiles,
@@ -589,6 +700,7 @@ pub fn run() {
                 project: Mutex::new(None),
                 watcher: Mutex::new(None),
                 bridge: bridge::start(app.handle()),
+                history: Mutex::new(()),
             });
             build_menu(app)?;
             Ok(())
@@ -605,7 +717,31 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{claude_project_dir_name, is_uuid, valid_folder_name};
+    use super::{claude_project_dir_name, is_relevant, is_uuid, menu_text, param_cause, valid_folder_name};
+    use crate::history::Cause;
+    use serde_json::json;
+    use std::path::Path;
+
+    #[test]
+    fn watched_files() {
+        let root = Path::new("proj");
+        for good in ["model.py", "params.toml", "boards/x.step", "profiles/mine.json", "lib/a.py"] {
+            assert_eq!(is_relevant(root, &root.join(good)).as_deref(), Some(good));
+        }
+        for bad in [".cad/out/a.py", "__pycache__/a.py", "CLAUDE.md", "params.toml.tmp", ".venv/a.py", ".model.py.cadorphin.tmp"] {
+            assert_eq!(is_relevant(root, &root.join(bad)), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn undo_labels() {
+        let cause = param_cause(&json!({"wall": 2.4}), Some(&json!({"wall": 2.2})));
+        assert_eq!(cause, Cause::Param { name: "wall".into(), from: "2.2".into(), to: "2.4".into() });
+        let cause = param_cause(&json!({"wall": 2.4}), None);
+        assert_eq!(cause, Cause::App { label: "wall = 2.4".into() });
+        assert!(menu_text("&Undo", Some("a & b"), "Ctrl+Z").starts_with("&Undo “a && b”"));
+        assert!(menu_text("&Undo", Some(&"x".repeat(200)), "Ctrl+Z").chars().count() < 70);
+    }
 
     #[test]
     fn claude_folder_names() {
