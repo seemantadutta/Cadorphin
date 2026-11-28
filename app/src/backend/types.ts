@@ -51,6 +51,12 @@ export interface HistoryStatus {
   error: string | null;
 }
 
+/** Preferences for undo. `cache_mb` is per project; 0 turns the build cache off. */
+export interface Limits {
+  steps: number;
+  cache_mb: number;
+}
+
 /** An undo or redo that was done. */
 export interface HistoryMoved {
   label: string;
@@ -214,6 +220,9 @@ export interface Backend {
   onFileChanged(cb: (paths: string[]) => void): Unsubscribe;
   /** Puts the project's files back (undo/redo). The watcher then triggers a rebuild. Null: nothing to do. */
   historyGo(to: HistoryMove): Promise<HistoryMoved | null>;
+  /** An earlier build of the project's files as they are now, or null. Its files load through loadAsset(). */
+  cachedBuild(): Promise<BuildManifest | null>;
+  setLimits(limits: Limits): Promise<void>;
   onHistory(cb: (status: HistoryStatus) => void): Unsubscribe;
   /** Terminal cadkit runs handled by the app's engine. */
   onAgentRun(cb: (run: AgentRun) => void): Unsubscribe;

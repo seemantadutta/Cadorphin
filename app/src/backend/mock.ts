@@ -221,6 +221,12 @@ export class MockBackend implements Backend {
     return null; // the preview's project isn't on disk
   }
 
+  async cachedBuild() {
+    return null;
+  }
+
+  async setLimits() {}
+
   onHistory(): Unsubscribe {
     return () => {};
   }

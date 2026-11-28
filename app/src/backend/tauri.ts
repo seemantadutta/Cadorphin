@@ -16,6 +16,7 @@ import type {
   HistoryMove,
   HistoryMoved,
   HistoryStatus,
+  Limits,
   MenuId,
   NewProjectOptions,
   ParamValue,
@@ -27,6 +28,7 @@ import type {
   TerminalId,
   Unsubscribe,
 } from "./types";
+import { settings } from "../settings";
 
 /**
  * Routes one app-wide Tauri event to per-terminal subscribers. Events for a terminal that has no
@@ -104,7 +106,8 @@ export class TauriBackend implements Backend {
   }
 
   openProject(path: string) {
-    return invoke<ProjectInfo>("open_project", { path });
+    const limits: Limits = { steps: settings.get("undoSteps"), cache_mb: settings.get("buildCacheMb") };
+    return invoke<ProjectInfo>("open_project", { path, limits });
   }
 
   projectInfo() {
@@ -117,6 +120,14 @@ export class TauriBackend implements Backend {
 
   historyGo(to: HistoryMove) {
     return invoke<HistoryMoved | null>("history_go", { to });
+  }
+
+  cachedBuild() {
+    return invoke<BuildManifest | null>("cached_build");
+  }
+
+  setLimits(limits: Limits) {
+    return invoke<void>("set_limits", { limits });
   }
 
   onHistory(cb: (status: HistoryStatus) => void): Unsubscribe {

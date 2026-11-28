@@ -24,7 +24,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 const VERSION: u32 = 1;
-pub const MAX_STEPS: usize = 200;
+pub const DEFAULT_STEPS: usize = 200;
 /// File edits this close together (an agent working through one request) are one step.
 const MERGE_FILES_MS: u64 = 5_000;
 /// Changes to the same parameter this close together (arrow-key nudges) are one step.
@@ -125,6 +125,7 @@ pub struct History {
     root: PathBuf,
     dir: PathBuf,
     journal: Journal,
+    max_steps: usize,
 }
 
 impl History {
@@ -137,7 +138,7 @@ impl History {
         self.save()
     }
 
-    pub fn load(root: &Path) -> Result<Self, String> {
+    pub fn load(root: &Path, max_steps: usize) -> Result<Self, String> {
         let dir = root.join(".cad").join("history");
         fs::create_dir_all(dir.join("objects")).map_err(|e| format!("{}: {e}", dir.display()))?;
         let path = dir.join("history.json");
@@ -154,7 +155,7 @@ impl History {
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
         let journal = journal.unwrap_or(Journal { version: VERSION, steps: vec![], pos: 0, sealed: true });
-        Ok(Self { root: root.to_path_buf(), dir, journal })
+        Ok(Self { root: root.to_path_buf(), dir, journal, max_steps: max_steps.max(2) })
     }
 
     pub fn status(&self) -> Status {
@@ -211,9 +212,9 @@ impl History {
         } else {
             j.sealed = true;
         }
-        let pruned = j.steps.len() > MAX_STEPS;
+        let pruned = j.steps.len() > self.max_steps;
         if pruned {
-            let extra = j.steps.len() - MAX_STEPS;
+            let extra = j.steps.len() - self.max_steps;
             j.steps.drain(..extra);
             j.pos -= extra;
         }
@@ -509,7 +510,7 @@ fn id_of(files: &Files) -> String {
 }
 
 /// Writes `<name>.tmp` next to the file, then renames it, so no reader sees half a file.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = path.with_file_name(format!(".{name}.cadorphin.tmp"));
     let perms = fs::metadata(path).ok().map(|m| m.permissions());
@@ -551,7 +552,7 @@ mod tests {
             fs::read_to_string(self.0.join(rel)).ok()
         }
         fn open(&self) -> History {
-            let mut h = History::load(&self.0).unwrap();
+            let mut h = History::load(&self.0, DEFAULT_STEPS).unwrap();
             h.begin_session(0).unwrap();
             h
         }
@@ -702,7 +703,7 @@ mod tests {
             h.record(Cause::Files, 10_000).unwrap();
         }
         p.write("model.py", "v3"); // edited while the app was closed
-        let mut h = History::load(&p.0).unwrap();
+        let mut h = History::load(&p.0, DEFAULT_STEPS).unwrap();
         h.begin_session(10_500).unwrap();
         h.go(Move::Undo, 20_000).unwrap();
         assert_eq!(p.read("model.py").unwrap(), "v2");
@@ -811,17 +812,18 @@ mod tests {
     fn old_steps_and_their_contents_are_dropped() {
         let p = Project::new();
         let mut h = p.open();
-        for i in 0..MAX_STEPS + 20 {
+        h.max_steps = 50;
+        for i in 0..70 {
             p.write("model.py", &format!("version {i}"));
             h.record(Cause::Files, 10_000 * (i as u64 + 1)).unwrap();
         }
-        assert_eq!(h.journal.steps.len(), MAX_STEPS);
-        assert_eq!(p.objects(), MAX_STEPS + 1); // each model.py, and the one params.toml
+        assert_eq!(h.journal.steps.len(), 50);
+        assert_eq!(p.objects(), 51); // each model.py, and the one params.toml
         let mut undone = 0;
         while h.go(Move::Undo, u64::MAX / 2).unwrap().is_some() {
             undone += 1;
         }
-        assert_eq!(undone, MAX_STEPS - 1);
+        assert_eq!(undone, 49);
         assert_eq!(p.read("model.py").unwrap(), "version 20");
     }
 
