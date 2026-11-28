@@ -227,10 +227,12 @@ dependencies = [
 name = "cadorphin"
 version = "1.0.0"
 dependencies = [
+ "flate2",
  "notify-debouncer-mini",
  "portable-pty",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

@@ -13,6 +13,9 @@ import type {
   CheckReport,
   EngineInfo,
   ExportResult,
+  HistoryMove,
+  HistoryMoved,
+  HistoryStatus,
   MenuId,
   NewProjectOptions,
   ParamValue,
@@ -112,6 +115,14 @@ export class TauriBackend implements Backend {
     return subscribe<string[]>("files-changed", cb);
   }
 
+  historyGo(to: HistoryMove) {
+    return invoke<HistoryMoved | null>("history_go", { to });
+  }
+
+  onHistory(cb: (status: HistoryStatus) => void): Unsubscribe {
+    return subscribe<HistoryStatus>("history-changed", cb);
+  }
+
   onAgentRun(cb: (run: AgentRun) => void): Unsubscribe {
     return subscribe<AgentRun>("agent-run", cb);
   }
@@ -185,8 +196,8 @@ export class TauriBackend implements Backend {
     await invoke("write_selection", { json, png: png ? Array.from(png) : null });
   }
 
-  writeParams(values: Record<string, ParamValue>) {
-    return invoke<SetParamsResult>("write_params", { values });
+  writeParams(values: Record<string, ParamValue>, previous?: Record<string, ParamValue>) {
+    return invoke<SetParamsResult>("write_params", { values, previous });
   }
 
   openTerminal(opts: { cwd?: string; command?: string; cols: number; rows: number }) {

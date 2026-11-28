@@ -35,9 +35,16 @@ function useTheme(choice: ThemeChoice): "light" | "dark" {
   return theme;
 }
 
+/** Where Ctrl+Z belongs to the text being typed. Sliders and checkboxes are inputs without text. */
+function isTextEntry(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable || target.closest("textarea, .xterm")) return true;
+  return target instanceof HTMLInputElement && !["range", "checkbox", "radio", "button"].includes(target.type);
+}
+
 export function App() {
   const backend = useBackend();
-  const { state, recent, openProject, closeProject, createProject, forgetRecent, runCheck, setParam, setPrinter, log } = useProject();
+  const { state, recent, openProject, closeProject, createProject, forgetRecent, runCheck, setParam, setPrinter, historyGo, log } = useProject();
   const [hidden, setHidden] = useState<Set<string>>(new Set());
   const [panelOpen, setPanelOpen] = useState(settings.get("bottomPanelOpen"));
   const [tab, setTab] = useState<BottomTab>("log");
@@ -172,11 +179,12 @@ export function App() {
         else if (id === "open") void openFolder();
         else if (id === "close") close();
         else if (id === "export") openExport();
+        else if (id === "undo" || id === "redo" || id === "back_to_working") void historyGo(id);
         else if (id === "preferences") setDialog({ kind: "prefs", section: "printer" });
         else if (id === "about") setDialog({ kind: "about" });
         else if (id === "check_updates") setUpdateCheck((n) => n + 1);
       }),
-    [backend, newProject, openFolder, close, openExport],
+    [backend, newProject, openFolder, close, openExport, historyGo],
   );
 
   // Ctrl/Cmd+Shift+C runs checks. Ctrl/Cmd+, opens Preferences (the menu accelerator does too;
@@ -197,6 +205,21 @@ export function App() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [check, openExport]);
+
+  // Ctrl/Cmd+Z undoes the last model change; Ctrl/Cmd+Shift+Z or Ctrl+Y redoes it. Not as menu
+  // accelerators: terminals (a textarea, to the page) and text fields keep these keys.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || dialog) return;
+      const key = e.key.toLowerCase();
+      const move = key === "z" ? (e.shiftKey ? "redo" : "undo") : key === "y" && !e.shiftKey ? "redo" : null;
+      if (!move || isTextEntry(e.target)) return;
+      e.preventDefault();
+      if (!e.repeat) void historyGo(move);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [dialog, historyGo]);
 
   // Show build failures in the log, but never pull the user out of a terminal (an agent may be
   // mid-edit); the status pill shows the failure there.
